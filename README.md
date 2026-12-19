@@ -91,7 +91,7 @@ Generated artifacts live in `.codetour/current/`:
 ## Platform & Build Requirements
 
 - **Runtime**: Single native binary—no Node.js, no Python, no web server. Works on macOS, Linux, and Windows (`open` / `xdg-open` / `rundll32`).
-- **Build time**: Go 1.24+ with **CGO enabled** and a C11 compiler (`clang` / `gcc`) is required because TypeScript and TSX AST parsing uses official `tree-sitter` C grammars (`github.com/tree-sitter/tree-sitter-typescript`). Go AST parsing uses the standard library `go/parser`.
+- **Build time**: Go 1.27+ with **CGO enabled** and a C11 compiler (`clang` / `gcc`) is required because TypeScript and TSX AST parsing uses official `tree-sitter` C grammars (`github.com/tree-sitter/tree-sitter-typescript`). Go AST parsing uses the standard library `go/parser`.
 - **Frontend rebuilds**: Node.js is only needed when modifying `web/`. The built single-file template is committed at `internal/report/dist/index.html` so `go build` works standalone.
 
 ## Development & Tests
