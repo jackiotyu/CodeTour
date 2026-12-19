@@ -68,6 +68,9 @@ func validateWith(s *jsonschema.Schema, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
 	}
+	if err := checkNoDuplicateJSONKeys(data); err != nil {
+		return fmt.Errorf("invalid JSON: %w", err)
+	}
 	if err := s.Validate(inst); err != nil {
 		return err
 	}

@@ -1009,3 +1009,154 @@ func TestPathEscapeInBatchArtifactsRejected(t *testing.T) {
 		assertValidateAndRenderReject(t, outDir, tourPath)
 	})
 }
+
+func injectDuplicateKey(t *testing.T, path, oldSub, newSub string) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), oldSub) {
+		t.Fatalf("substring %q not found in %s", oldSub, path)
+	}
+	updated := strings.Replace(string(raw), oldSub, newSub, 1)
+	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTamperedBatchMetadataAndDuplicateKeysAndWindowsPathsRejected(t *testing.T) {
+	t.Run("tampered_estimated_chars_single_llm_input", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareSingleFixture(t)
+		llm.Batching.Batches[0].EstimatedChars += 10
+		data, err := json.MarshalIndent(llm, "", "  ")
+		writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+		assertValidateAndRenderReject(t, outDir, tourPath, "estimated_chars")
+	})
+
+	t.Run("tampered_estimated_chars_batched_llm_input", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareBatchedFixture(t)
+		llm.Batching.Batches[0].EstimatedChars += 10
+		data, err := json.MarshalIndent(llm, "", "  ")
+		writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+		assertValidateAndRenderReject(t, outDir, tourPath, "estimated_chars")
+	})
+
+	t.Run("tampered_estimated_chars_and_constraints_in_batch_001", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			mutate  func(bf *manifest.LLMBatchFile)
+			wantSub string
+		}{
+			{"estimated_chars", func(bf *manifest.LLMBatchFile) { bf.EstimatedChars += 10 }, "estimated_chars"},
+			{"constraints", func(bf *manifest.LLMBatchFile) { bf.Constraints.NoLineNumbers = false }, "constraints"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				outDir, _, llm, tourPath := prepareBatchedFixture(t)
+				bPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].File))
+				raw, err := os.ReadFile(bPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var bf manifest.LLMBatchFile
+				if err := json.Unmarshal(raw, &bf); err != nil {
+					t.Fatal(err)
+				}
+				tc.mutate(&bf)
+				data, err := json.MarshalIndent(bf, "", "  ")
+				writeJSONBytes(t, bPath, data, err)
+				assertValidateAndRenderReject(t, outDir, tourPath, tc.wantSub)
+			})
+		}
+	})
+
+	t.Run("duplicate_json_keys", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			passSnapshot bool
+			tamper       func(t *testing.T, outDir string, llm manifest.LLMInput, tourPath string)
+		}{
+			{
+				name: "llm-input.json",
+				tamper: func(t *testing.T, outDir string, _ manifest.LLMInput, _ string) {
+					injectDuplicateKey(t, filepath.Join(outDir, "llm-input.json"), `"schema_version": "1.0"`, `"schema_version": "1.0", "schema_version": "1.0"`)
+				},
+			},
+			{
+				name: "batch_001.json",
+				tamper: func(t *testing.T, outDir string, llm manifest.LLMInput, _ string) {
+					injectDuplicateKey(t, filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].File)), `"schema_version": "1.0"`, `"schema_version": "1.0", "schema_version": "1.0"`)
+				},
+			},
+			{
+				name: "batch_001.summary.json",
+				tamper: func(t *testing.T, outDir string, llm manifest.LLMInput, _ string) {
+					injectDuplicateKey(t, filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].SummaryFile)), `"status": "completed"`, `"status": "failed", "status": "completed"`)
+				},
+			},
+			{
+				name: "tour.json",
+				tamper: func(t *testing.T, _ string, _ manifest.LLMInput, tourPath string) {
+					injectDuplicateKey(t, tourPath, `"schema_version": "1.0"`, `"schema_version": "1.0", "schema_version": "1.0"`)
+				},
+			},
+			{
+				name: "manifest.json",
+				tamper: func(t *testing.T, outDir string, _ manifest.LLMInput, _ string) {
+					injectDuplicateKey(t, filepath.Join(outDir, "manifest.json"), `"schema_version": "1.0"`, `"schema_version": "1.0", "schema_version": "1.0"`)
+				},
+			},
+			{
+				name:         "snapshot.json",
+				passSnapshot: true,
+				tamper: func(t *testing.T, outDir string, _ manifest.LLMInput, _ string) {
+					injectDuplicateKey(t, filepath.Join(outDir, "snapshot.json"), `"schema_version": "1.0"`, `"schema_version": "1.0", "schema_version": "1.0"`)
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				outDir, _, llm, tourPath := prepareBatchedFixture(t)
+				tc.tamper(t, outDir, llm, tourPath)
+
+				vArgs := []string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--tour", tourPath}
+				if tc.passSnapshot {
+					vArgs = append(vArgs, "--snapshot", filepath.Join(outDir, "snapshot.json"))
+				}
+				var stdout, stderr bytes.Buffer
+				if code := Run(vArgs, &stdout, &stderr); code == 0 {
+					t.Fatalf("expected validate to reject duplicate JSON keys in %s, stdout=%s", tc.name, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), "duplicate JSON key") {
+					t.Fatalf("expected validate stderr to contain %q for %s, got:\n%s", "duplicate JSON key", tc.name, stderr.String())
+				}
+
+				stdout.Reset()
+				stderr.Reset()
+				if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
+					t.Fatalf("expected render to reject duplicate JSON keys in %s, stdout=%s", tc.name, stdout.String())
+				}
+				if !strings.Contains(stderr.String(), "duplicate JSON key") {
+					t.Fatalf("expected render stderr to contain %q for %s, got:\n%s", "duplicate JSON key", tc.name, stderr.String())
+				}
+				if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("report.html must not exist after rejected render for %s", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("windows_style_paths_in_llm_input", func(t *testing.T) {
+		for _, badPath := range []string{`batches\batch_001.json`, `C:/batch_001.json`, `C:batch_001.json`} {
+			t.Run(badPath, func(t *testing.T) {
+				outDir, _, llm, tourPath := prepareBatchedFixture(t)
+				llm.Batching.Batches[0].File = badPath
+				data, err := json.MarshalIndent(llm, "", "  ")
+				writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+				assertValidateAndRenderReject(t, outDir, tourPath)
+			})
+		}
+	})
+}

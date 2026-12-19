@@ -1,8 +1,6 @@
 package tour
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,14 +17,9 @@ import (
 // ValidateBatchSummary strictly validates a single Stage 1 batch summary JSON payload
 // against batch-summary.schema.json, the expected batch assignment, and manifest chunk IDs.
 func ValidateBatchSummary(m manifest.Manifest, expectedBatch manifest.LLMBatch, totalBatches int, summaryJSON []byte) (*BatchSummary, []string, error) {
-	dec := json.NewDecoder(bytes.NewReader(summaryJSON))
-	dec.DisallowUnknownFields()
 	var s BatchSummary
-	if err := dec.Decode(&s); err != nil {
+	if err := schema.DecodeStrictJSON(summaryJSON, &s); err != nil {
 		return nil, []string{fmt.Sprintf("batch %d summary JSON syntax/field error: %v", expectedBatch.BatchIndex, err)}, errors.New("batch summary validation failed")
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, []string{fmt.Sprintf("batch %d summary has unexpected trailing content after JSON object", expectedBatch.BatchIndex)}, errors.New("batch summary validation failed")
 	}
 
 	var errs []string
@@ -106,14 +99,9 @@ func validateBatchInputUnderRoot(m manifest.Manifest, llm manifest.LLMInput, roo
 	if err != nil {
 		return []string{fmt.Sprintf("batch %d missing or unreadable input file %q: %v", b.BatchIndex, b.File, err)}
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
 	var bf manifest.LLMBatchFile
-	if err := dec.Decode(&bf); err != nil {
+	if err := schema.DecodeStrictJSON(data, &bf); err != nil {
 		return []string{fmt.Sprintf("batch %d input file %q JSON syntax/field error: %v", b.BatchIndex, b.File, err)}
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return []string{fmt.Sprintf("batch %d input file %q has unexpected trailing content after JSON object", b.BatchIndex, b.File)}
 	}
 
 	var errs []string

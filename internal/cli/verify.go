@@ -1,11 +1,8 @@
 package cli
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 
@@ -28,14 +25,9 @@ func loadAndValidateLLMArtifacts(m manifest.Manifest, llmPath string, explicit b
 		return validatedLLMArtifacts{}, nil, fmt.Errorf("read llm-input %s: %w", llmPath, err)
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(llmBytes))
-	dec.DisallowUnknownFields()
 	var llm manifest.LLMInput
-	if err := dec.Decode(&llm); err != nil {
+	if err := schema.DecodeStrictJSON(llmBytes, &llm); err != nil {
 		return validatedLLMArtifacts{}, nil, fmt.Errorf("parse llm-input %s: %w", llmPath, err)
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return validatedLLMArtifacts{}, nil, fmt.Errorf("parse llm-input %s: unexpected trailing content after JSON object", llmPath)
 	}
 
 	if err := schema.ValidateLLMInput(llmBytes); err != nil {

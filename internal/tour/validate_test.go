@@ -135,6 +135,21 @@ func TestValidateRejectsAntiHallucinationCases(t *testing.T) {
 			json:    `{"schema_version":"1.0","overview":"x"`,
 			wantSub: "JSON syntax",
 		},
+		{
+			name:    "top-level duplicate key",
+			json:    `{"schema_version":"1.0","overview":"a","overview":"b","sections":[{"section_id":"s_001","title":"t","summary":"s","chunk_ids":["c_0001","c_0002"],"confidence":"high"}],"risks":[],"questions":[]}`,
+			wantSub: "duplicate JSON key",
+		},
+		{
+			name:    "nested duplicate key in sections[0]",
+			json:    `{"schema_version":"1.0","overview":"x","sections":[{"section_id":"s_001","title":"a","title":"b","summary":"s","chunk_ids":["c_0001","c_0002"],"confidence":"high"}],"risks":[],"questions":[]}`,
+			wantSub: "duplicate JSON key",
+		},
+		{
+			name:    "trailing json content",
+			json:    `{"schema_version":"1.0","overview":"x","sections":[{"section_id":"s_001","title":"t","summary":"s","chunk_ids":["c_0001","c_0002"],"confidence":"high"}],"risks":[],"questions":[]} {"extra":1}`,
+			wantSub: "trailing content",
+		},
 	}
 
 	for _, tc := range cases {
@@ -148,5 +163,26 @@ func TestValidateRejectsAntiHallucinationCases(t *testing.T) {
 				t.Errorf("expected error containing %q, got %q", tc.wantSub, joined)
 			}
 		})
+	}
+}
+
+func TestValidateValidMultiSectionTour(t *testing.T) {
+	raw := []byte(`{
+		"schema_version": "1.0",
+		"overview": "Splits changes into two sections.",
+		"sections": [
+			{"section_id": "s_001", "title": "First", "summary": "First change", "chunk_ids": ["c_0001"], "confidence": "high"},
+			{"section_id": "s_002", "title": "Second", "summary": "Second change", "chunk_ids": ["c_0002"], "confidence": "medium"}
+		],
+		"risks": [],
+		"questions": []
+	}`)
+
+	tr, errs, err := Validate(sampleManifest(), raw)
+	if err != nil {
+		t.Fatalf("expected valid multi-section tour, got err=%v errs=%v", err, errs)
+	}
+	if len(tr.Sections) != 2 {
+		t.Fatalf("expected 2 sections, got %d", len(tr.Sections))
 	}
 }

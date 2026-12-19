@@ -269,7 +269,13 @@ func TestValidateArtifactRelPath(t *testing.T) {
 		{name: "windows drive backslash", input: `C:\x`, wantErr: true},
 		{name: "windows drive slash", input: "C:/x", wantErr: true},
 		{name: "windows drive relative", input: "C:x", wantErr: true},
+		{name: "lowercase windows drive slash", input: "d:/x", wantErr: true},
+		{name: "lowercase windows drive relative", input: "d:x", wantErr: true},
 		{name: "windows unc", input: `\\server\share\x`, wantErr: true},
+		{name: "unc forward slash", input: "//server/share/x", wantErr: true},
+		{name: "mixed dot dot", input: "./../a.json", wantErr: true},
+		{name: "trailing slash dir", input: "batches/", wantErr: true},
+		{name: "trailing slash file", input: "batches/batch_001.json/", wantErr: true},
 		{name: "nul byte", input: "batches/a\x00b.json", wantErr: true},
 	}
 
@@ -858,4 +864,397 @@ func TestCustomMaxLineCharsSchemaRoundTrip(t *testing.T) {
 	if err := ValidateBatchAllocation(m, LLMInputBundle{Index: roundTripped}); err != nil {
 		t.Fatalf("ValidateBatchAllocation on round-tripped index failed: %v", err)
 	}
+}
+
+func TestBatchFileMetadataTampering(t *testing.T) {
+	makeBatched := func() (Manifest, LLMInputBundle) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+			makeChunk("c_0003", "c.go", "return 3"),
+		)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 100000})
+	}
+
+	cases := []struct {
+		name      string
+		tamper    func(*LLMBatchFile)
+		wantField string
+	}{
+		{name: "schema_version", tamper: func(bf *LLMBatchFile) { bf.SchemaVersion = "999.0.0" }, wantField: "schema_version"},
+		{name: "task", tamper: func(bf *LLMBatchFile) { bf.Task = "wrong_task" }, wantField: "task"},
+		{name: "batch_index", tamper: func(bf *LLMBatchFile) { bf.BatchIndex = 99 }, wantField: "batch_index"},
+		{name: "total_batches", tamper: func(bf *LLMBatchFile) { bf.TotalBatches = 99 }, wantField: "total_batches"},
+		{name: "summary_file", tamper: func(bf *LLMBatchFile) { bf.SummaryFile = "wrong/summary.json" }, wantField: "summary_file"},
+		{name: "chunk_count", tamper: func(bf *LLMBatchFile) { bf.ChunkCount = 99 }, wantField: "chunk_count"},
+		{name: "estimated_chars", tamper: func(bf *LLMBatchFile) { bf.EstimatedChars += 1 }, wantField: "estimated_chars"},
+		{name: "constraints.allowed_chunk_ids_only", tamper: func(bf *LLMBatchFile) { bf.Constraints.AllowedChunkIDsOnly = false }, wantField: "allowed_chunk_ids_only"},
+		{name: "constraints.require_all_chunks", tamper: func(bf *LLMBatchFile) { bf.Constraints.RequireAllChunks = false }, wantField: "require_all_chunks"},
+		{name: "constraints.no_line_numbers", tamper: func(bf *LLMBatchFile) { bf.Constraints.NoLineNumbers = false }, wantField: "no_line_numbers"},
+		{name: "constraints.no_duplicate_chunks", tamper: func(bf *LLMBatchFile) { bf.Constraints.NoDuplicateChunks = false }, wantField: "no_duplicate_chunks"},
+		{name: "constraints.inferred_cross_batch_only", tamper: func(bf *LLMBatchFile) { bf.Constraints.InferredCrossBatchOnly = false }, wantField: "inferred_cross_batch_only"},
+		{name: "constraints.fail_on_batch_error", tamper: func(bf *LLMBatchFile) { bf.Constraints.FailOnBatchError = false }, wantField: "fail_on_batch_error"},
+		{name: "chunk_ids length mismatch", tamper: func(bf *LLMBatchFile) { bf.ChunkIDs = []string{} }, wantField: "chunk_ids"},
+		{name: "chunk_ids element mismatch", tamper: func(bf *LLMBatchFile) { bf.ChunkIDs = []string{"c_9999"} }, wantField: "chunk_ids[0]"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, bundle := makeBatched()
+			batchIdx := 1
+			expectedBatch := bundle.Index.Batching.Batches[batchIdx]
+			bf := &bundle.Batches[batchIdx]
+			wantBatch := fmt.Sprintf("batch %d", expectedBatch.BatchIndex)
+			tc.tamper(bf)
+
+			err := ValidateBatchAllocation(m, bundle)
+			if err == nil {
+				t.Fatalf("ValidateBatchAllocation expected error for tampered %s, got nil", tc.name)
+			}
+			for _, want := range []string{wantBatch, tc.wantField} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("ValidateBatchAllocation error %q missing expected substring %q", err.Error(), want)
+				}
+			}
+
+			errs := ValidateBatchFileAgainstManifest(m, bundle.Index, expectedBatch, *bf)
+			if len(errs) == 0 {
+				t.Fatalf("ValidateBatchFileAgainstManifest expected error for tampered %s, got none", tc.name)
+			}
+			for _, want := range []string{wantBatch, tc.wantField} {
+				if !strings.Contains(errs[0], want) {
+					t.Fatalf("ValidateBatchFileAgainstManifest error %q missing expected substring %q", errs[0], want)
+				}
+			}
+		})
+	}
+}
+
+func TestLLMInputMetadataTampering(t *testing.T) {
+	makeSingle := func() (Manifest, LLMInput) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+		)
+		m.Stats.BinaryFiles = 1
+		m.Stats.UnsupportedFiles = 2
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: 10000}).Index
+	}
+
+	makeBatched := func() (Manifest, LLMInput) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+			makeChunk("c_0003", "c.go", "return 3"),
+		)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 100000}).Index
+	}
+
+	cases := []struct {
+		name    string
+		build   func() (Manifest, LLMInput)
+		wantErr string
+	}{
+		{
+			name: "repository.languages mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Repository.Languages = []string{"go", "python"}
+				return m, idx
+			},
+			wantErr: "repository.languages",
+		},
+		{
+			name: "stats.files_total mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Stats.FilesTotal = 99
+				return m, idx
+			},
+			wantErr: "stats.files_total",
+		},
+		{
+			name: "stats.binary_files mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Stats.BinaryFiles = 99
+				return m, idx
+			},
+			wantErr: "stats.binary_files",
+		},
+		{
+			name: "stats.unsupported_files mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Stats.UnsupportedFiles = 99
+				return m, idx
+			},
+			wantErr: "stats.unsupported_files",
+		},
+		{
+			name: "single mode batch estimated_chars mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].EstimatedChars += 1
+				return m, idx
+			},
+			wantErr: "batch 1 estimated_chars",
+		},
+		{
+			name: "batched mode batch estimated_chars mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].EstimatedChars += 1
+				return m, idx
+			},
+			wantErr: "batch 2 estimated_chars",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, idx := tc.build()
+			err := ValidateLLMInputAgainstManifest(m, idx)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}
+
+func TestUnicodeMultiByteHandling(t *testing.T) {
+	cjk := "你好世界测试代码"
+	emoji := "🚀🔥✨🎉"
+	combining := "cafe\u0301 na\u0069\u0308ve"
+
+	// Build an ASCII line with the exact same rune count as cjk+emoji+combining.
+	mixed := cjk + " " + emoji + " " + combining
+	mixedRunes := utf8.RuneCountInString(mixed)
+	asciiSameRunes := strings.Repeat("a", mixedRunes)
+
+	mMixed := makeTestManifest(makeChunk("c_0001", "unicode.go", mixed))
+	mASCII := makeTestManifest(makeChunk("c_0001", "unicode.go", asciiSameRunes))
+
+	bMixed := BuildLLMInput(mMixed, LLMInputOptions{MaxLineChars: 200, BatchSize: 10, MaxBatchChars: 10000})
+	bASCII := BuildLLMInput(mASCII, LLMInputOptions{MaxLineChars: 200, BatchSize: 10, MaxBatchChars: 10000})
+
+	chMixed := bMixed.Index.Chunks[0]
+	if chMixed.ExcerptChars != mixedRunes {
+		t.Fatalf("ExcerptChars = %d, want exact rune count %d", chMixed.ExcerptChars, mixedRunes)
+	}
+	if bMixed.Index.Batching.Batches[0].EstimatedChars <= bASCII.Index.Batching.Batches[0].EstimatedChars {
+		t.Fatalf("expected multi-byte EstimatedChars (%d) > equal-rune ASCII (%d)",
+			bMixed.Index.Batching.Batches[0].EstimatedChars,
+			bASCII.Index.Batching.Batches[0].EstimatedChars,
+		)
+	}
+
+	// Verify truncateLine preserves valid UTF-8 and stays within MaxLineChars runes.
+	for _, tc := range []struct {
+		name     string
+		input    string
+		maxRunes int
+	}{
+		{name: "CJK truncated", input: strings.Repeat("中文", 80), maxRunes: 50},
+		{name: "emoji truncated", input: strings.Repeat("🚀🔥", 60), maxRunes: 40},
+		{name: "combining truncated", input: strings.Repeat("e\u0301", 80), maxRunes: 35},
+		{name: "maxRunes smaller than suffix", input: strings.Repeat("🚀🔥", 20), maxRunes: 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, cut := truncateLine(tc.input, tc.maxRunes)
+			if !cut {
+				t.Fatalf("expected truncation for %s", tc.name)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("truncateLine produced invalid UTF-8: %q", got)
+			}
+			if rc := utf8.RuneCountInString(got); rc > tc.maxRunes {
+				t.Fatalf("truncateLine rune count %d exceeds maxRunes %d", rc, tc.maxRunes)
+			}
+		})
+	}
+
+	// Round-trip validation.
+	if err := ValidateBatchAllocation(mMixed, bMixed); err != nil {
+		t.Fatalf("ValidateBatchAllocation failed: %v", err)
+	}
+	raw, err := json.Marshal(bMixed.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.ValidateLLMInput(raw); err != nil {
+		t.Fatalf("schema.ValidateLLMInput failed: %v", err)
+	}
+	var rt LLMInput
+	if err := json.Unmarshal(raw, &rt); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateLLMInputAgainstManifest(mMixed, rt); err != nil {
+		t.Fatalf("ValidateLLMInputAgainstManifest on round-tripped unicode index failed: %v", err)
+	}
+}
+
+func TestCustomMaxLineCharsBatchedModeRoundTrip(t *testing.T) {
+	m := makeTestManifest(
+		makeChunk("c_0001", "cjk.go", "// "+strings.Repeat("中文日志🚀", 60)),
+		makeChunk("c_0002", "emoji.go", "// "+strings.Repeat("🔥e\u0301", 70)),
+		makeChunk("c_0003", "short.go", "return 1"),
+	)
+	bundle := BuildLLMInput(m, LLMInputOptions{
+		MaxLineChars:  80,
+		BatchSize:     2,
+		MaxBatchChars: 100000,
+	})
+
+	if bundle.Index.Mode != LLMModeBatched {
+		t.Fatalf("expected batched mode, got %q", bundle.Index.Mode)
+	}
+	if bundle.Index.Batching.MaxLineChars != 80 {
+		t.Fatalf("expected MaxLineChars=80, got %d", bundle.Index.Batching.MaxLineChars)
+	}
+
+	rawIndex, err := json.Marshal(bundle.Index)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.ValidateLLMInput(rawIndex); err != nil {
+		t.Fatalf("schema.ValidateLLMInput failed: %v", err)
+	}
+	var rtIndex LLMInput
+	if err := json.Unmarshal(rawIndex, &rtIndex); err != nil {
+		t.Fatal(err)
+	}
+
+	rtBatches := make([]LLMBatchFile, len(bundle.Batches))
+	for i, bf := range bundle.Batches {
+		rawBatch, err := json.Marshal(bf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := schema.ValidateLLMBatch(rawBatch); err != nil {
+			t.Fatalf("batch %d schema validation failed: %v", bf.BatchIndex, err)
+		}
+		if err := json.Unmarshal(rawBatch, &rtBatches[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rtBundle := LLMInputBundle{Index: rtIndex, Batches: rtBatches}
+	if err := ValidateBatchAllocation(m, rtBundle); err != nil {
+		t.Fatalf("ValidateBatchAllocation on round-tripped batched bundle failed: %v", err)
+	}
+	for i, bf := range rtBatches {
+		if errs := ValidateBatchFileAgainstManifest(m, rtIndex, rtIndex.Batching.Batches[i], bf); len(errs) > 0 {
+			t.Fatalf("ValidateBatchFileAgainstManifest batch %d failed: %v", bf.BatchIndex, errs)
+		}
+		for _, ch := range bf.Chunks {
+			for _, dl := range ch.DiffExcerpt {
+				if !utf8.ValidString(dl.Code) {
+					t.Fatalf("invalid UTF-8 in batch %d chunk %s", bf.BatchIndex, ch.ChunkID)
+				}
+				if rc := utf8.RuneCountInString(dl.Code); rc > 80 {
+					t.Fatalf("chunk %s line rune count %d exceeds MaxLineChars 80", ch.ChunkID, rc)
+				}
+			}
+		}
+	}
+
+	// Tampering MaxLineChars must cause excerpt/metadata mismatch detection.
+	tampered := rtIndex
+	tampered.Batching.MaxLineChars = 120
+	if err := ValidateLLMInputAgainstManifest(m, tampered); err == nil {
+		t.Fatal("expected error when MaxLineChars is tampered in batched index")
+	}
+	if errs := ValidateBatchFileAgainstManifest(m, tampered, tampered.Batching.Batches[0], rtBatches[0]); len(errs) == 0 {
+		t.Fatal("expected batch file mismatch when MaxLineChars is tampered")
+	}
+}
+
+func TestSingleVsBatchedModeBoundaries(t *testing.T) {
+	t.Run("0 chunks single mode 0 batches", func(t *testing.T) {
+		m := makeTestManifest()
+		b := BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 10000})
+		if b.Index.Mode != LLMModeSingle || b.Index.Batching.TotalBatches != 0 || len(b.Batches) != 0 {
+			t.Fatalf("unexpected 0-chunk result: mode=%s total_batches=%d batch_files=%d",
+				b.Index.Mode, b.Index.Batching.TotalBatches, len(b.Batches))
+		}
+		if err := ValidateBatchAllocation(m, b); err != nil {
+			t.Fatalf("ValidateBatchAllocation failed: %v", err)
+		}
+	})
+
+	t.Run("1 chunk single mode 1 batch", func(t *testing.T) {
+		m := makeTestManifest(makeChunk("c_0001", "a.go", "return 1"))
+		b := BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 10000})
+		if b.Index.Mode != LLMModeSingle || b.Index.Batching.TotalBatches != 1 || len(b.Batches) != 0 {
+			t.Fatalf("unexpected 1-chunk result: mode=%s total_batches=%d batch_files=%d",
+				b.Index.Mode, b.Index.Batching.TotalBatches, len(b.Batches))
+		}
+		if err := ValidateBatchAllocation(m, b); err != nil {
+			t.Fatalf("ValidateBatchAllocation failed: %v", err)
+		}
+	})
+
+	t.Run("exact BatchSize stays single mode", func(t *testing.T) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+			makeChunk("c_0003", "c.go", "return 3"),
+		)
+		b := BuildLLMInput(m, LLMInputOptions{BatchSize: 3, MaxBatchChars: 100000})
+		if b.Index.Mode != LLMModeSingle || b.Index.Batching.TotalBatches != 1 || len(b.Batches) != 0 {
+			t.Fatalf("expected single mode with 1 batch at exact BatchSize, got mode=%s total_batches=%d batch_files=%d",
+				b.Index.Mode, b.Index.Batching.TotalBatches, len(b.Batches))
+		}
+		if err := ValidateBatchAllocation(m, b); err != nil {
+			t.Fatalf("ValidateBatchAllocation failed: %v", err)
+		}
+	})
+
+	t.Run("BatchSize+1 triggers batched mode with 2 batches", func(t *testing.T) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+			makeChunk("c_0003", "c.go", "return 3"),
+			makeChunk("c_0004", "d.go", "return 4"),
+		)
+		b := BuildLLMInput(m, LLMInputOptions{BatchSize: 3, MaxBatchChars: 100000})
+		if b.Index.Mode != LLMModeBatched || b.Index.Batching.TotalBatches != 2 || len(b.Batches) != 2 {
+			t.Fatalf("expected batched mode with 2 batches at BatchSize+1, got mode=%s total_batches=%d batch_files=%d",
+				b.Index.Mode, b.Index.Batching.TotalBatches, len(b.Batches))
+		}
+		if err := ValidateBatchAllocation(m, b); err != nil {
+			t.Fatalf("ValidateBatchAllocation failed: %v", err)
+		}
+	})
+
+	t.Run("exact MaxBatchChars boundary vs +1 char", func(t *testing.T) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+		)
+		base := BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: 100000})
+		exact := base.Index.Batching.Batches[0].EstimatedChars
+
+		atLimit := BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: exact})
+		if atLimit.Index.Mode != LLMModeSingle || atLimit.Index.Batching.TotalBatches != 1 {
+			t.Fatalf("expected single mode at exact MaxBatchChars (%d), got mode=%s total_batches=%d",
+				exact, atLimit.Index.Mode, atLimit.Index.Batching.TotalBatches)
+		}
+		if err := ValidateBatchAllocation(m, atLimit); err != nil {
+			t.Fatalf("ValidateBatchAllocation at limit failed: %v", err)
+		}
+
+		overByOne := BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: exact - 1})
+		if overByOne.Index.Mode != LLMModeBatched || overByOne.Index.Batching.TotalBatches != 2 {
+			t.Fatalf("expected batched mode with 2 batches at MaxBatchChars=%d (1 char under total %d), got mode=%s total_batches=%d",
+				exact-1, exact, overByOne.Index.Mode, overByOne.Index.Batching.TotalBatches)
+		}
+		if err := ValidateBatchAllocation(m, overByOne); err != nil {
+			t.Fatalf("ValidateBatchAllocation over limit failed: %v", err)
+		}
+	})
 }

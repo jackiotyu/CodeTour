@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/codetour/codetour/internal/manifest"
+	"github.com/codetour/codetour/internal/schema"
 	"github.com/codetour/codetour/internal/tour"
 )
 
@@ -32,7 +32,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	var m manifest.Manifest
-	if err := json.Unmarshal(mBytes, &m); err != nil {
+	if err := schema.DecodeStrictJSON(mBytes, &m); err != nil {
 		fmt.Fprintf(stderr, "error: parse manifest %s: %v\n", *manifestPath, err)
 		return 1
 	}
@@ -65,7 +65,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		var snap manifest.Snapshot
-		if err := json.Unmarshal(snapBytes, &snap); err != nil {
+		if err := schema.DecodeStrictJSON(snapBytes, &snap); err != nil {
 			fmt.Fprintf(stderr, "error: parse snapshot %s: %v\n", *snapshotPath, err)
 			return 1
 		}

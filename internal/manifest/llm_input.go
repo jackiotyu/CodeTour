@@ -213,6 +213,9 @@ func ValidateArtifactRelPath(rel string) (string, error) {
 	if strings.HasPrefix(rel, "/") || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("artifact path %q must be relative", rel)
 	}
+	if strings.HasSuffix(rel, "/") {
+		return "", fmt.Errorf("artifact path %q must not end with '/'", rel)
+	}
 	if len(rel) >= 2 && isASCIIAlpha(rel[0]) && rel[1] == ':' {
 		return "", fmt.Errorf("artifact path %q must not include a Windows drive prefix", rel)
 	}
@@ -341,6 +344,29 @@ func compareLLMChunkFields(expected, actual LLMChunk, checkExcerpt bool) []strin
 	return diffs
 }
 
+func compareLLMConstraints(expected, actual LLMConstraints) []string {
+	var diffs []string
+	if actual.AllowedChunkIDsOnly != expected.AllowedChunkIDsOnly {
+		diffs = append(diffs, fmt.Sprintf("allowed_chunk_ids_only: got %t, expected %t", actual.AllowedChunkIDsOnly, expected.AllowedChunkIDsOnly))
+	}
+	if actual.RequireAllChunks != expected.RequireAllChunks {
+		diffs = append(diffs, fmt.Sprintf("require_all_chunks: got %t, expected %t", actual.RequireAllChunks, expected.RequireAllChunks))
+	}
+	if actual.NoLineNumbers != expected.NoLineNumbers {
+		diffs = append(diffs, fmt.Sprintf("no_line_numbers: got %t, expected %t", actual.NoLineNumbers, expected.NoLineNumbers))
+	}
+	if actual.NoDuplicateChunks != expected.NoDuplicateChunks {
+		diffs = append(diffs, fmt.Sprintf("no_duplicate_chunks: got %t, expected %t", actual.NoDuplicateChunks, expected.NoDuplicateChunks))
+	}
+	if actual.InferredCrossBatchOnly != expected.InferredCrossBatchOnly {
+		diffs = append(diffs, fmt.Sprintf("inferred_cross_batch_only: got %t, expected %t", actual.InferredCrossBatchOnly, expected.InferredCrossBatchOnly))
+	}
+	if actual.FailOnBatchError != expected.FailOnBatchError {
+		diffs = append(diffs, fmt.Sprintf("fail_on_batch_error: got %t, expected %t", actual.FailOnBatchError, expected.FailOnBatchError))
+	}
+	return diffs
+}
+
 // ValidateLLMChunkAgainstManifest verifies that an LLMChunk exactly matches the deterministic
 // projection of the authoritative manifest Chunk under the given batching excerpt limits.
 func ValidateLLMChunkAgainstManifest(expected Chunk, actual LLMChunk, batching LLMBatching) []string {
@@ -371,6 +397,12 @@ func validateBatchFileWithChunkMap(chunkByID map[string]Chunk, llm LLMInput, exp
 	}
 	if bf.ChunkCount != expectedBatch.ChunkCount {
 		errs = append(errs, fmt.Sprintf("batch %d%s has chunk_count %d, expected %d", expectedBatch.BatchIndex, fileLabel, bf.ChunkCount, expectedBatch.ChunkCount))
+	}
+	if bf.EstimatedChars != expectedBatch.EstimatedChars {
+		errs = append(errs, fmt.Sprintf("batch %d%s has estimated_chars %d, expected %d", expectedBatch.BatchIndex, fileLabel, bf.EstimatedChars, expectedBatch.EstimatedChars))
+	}
+	if diffs := compareLLMConstraints(llm.Constraints, bf.Constraints); len(diffs) > 0 {
+		errs = append(errs, fmt.Sprintf("batch %d%s constraints mismatch with llm-input: %s", expectedBatch.BatchIndex, fileLabel, strings.Join(diffs, "; ")))
 	}
 	if len(bf.ChunkIDs) != len(expectedBatch.ChunkIDs) {
 		errs = append(errs, fmt.Sprintf("batch %d%s has %d chunk_ids, expected %d", expectedBatch.BatchIndex, fileLabel, len(bf.ChunkIDs), len(expectedBatch.ChunkIDs)))
@@ -425,6 +457,18 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 	}
 	if llm.Stats.ChunksTotal != len(m.Chunks) {
 		return fmt.Errorf("stats.chunks_total (%d) does not match manifest chunks length (%d)", llm.Stats.ChunksTotal, len(m.Chunks))
+	}
+	if !slices.Equal(llm.Repository.Languages, m.Repository.Languages) {
+		return fmt.Errorf("repository.languages (%v) does not match manifest (%v)", llm.Repository.Languages, m.Repository.Languages)
+	}
+	if llm.Stats.FilesTotal != m.Stats.FilesTotal {
+		return fmt.Errorf("stats.files_total (%d) does not match manifest (%d)", llm.Stats.FilesTotal, m.Stats.FilesTotal)
+	}
+	if llm.Stats.BinaryFiles != m.Stats.BinaryFiles {
+		return fmt.Errorf("stats.binary_files (%d) does not match manifest (%d)", llm.Stats.BinaryFiles, m.Stats.BinaryFiles)
+	}
+	if llm.Stats.UnsupportedFiles != m.Stats.UnsupportedFiles {
+		return fmt.Errorf("stats.unsupported_files (%d) does not match manifest (%d)", llm.Stats.UnsupportedFiles, m.Stats.UnsupportedFiles)
 	}
 	if llm.Batching.MaxChunksPerBatch < 1 {
 		return fmt.Errorf("batching.max_chunks_per_batch must be >= 1, got %d", llm.Batching.MaxChunksPerBatch)
@@ -509,6 +553,8 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 			return fmt.Errorf("single mode inline chunks length (%d) does not match manifest chunks (%d)", len(llm.Chunks), len(m.Chunks))
 		}
 		seenInline := make(map[string]struct{}, len(llm.Chunks))
+		maxLineChars := effectiveMaxLineChars(llm.Batching)
+		expectedChars := 0
 		for i, ch := range llm.Chunks {
 			mc, ok := chunkByID[ch.ChunkID]
 			if !ok {
@@ -521,9 +567,11 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 			if len(m.Chunks) > 0 && ch.ChunkID != llm.Batching.Batches[0].ChunkIDs[i] {
 				return fmt.Errorf("single mode inline chunk at position %d (%q) does not match batch chunk_ids (%q)", i, ch.ChunkID, llm.Batching.Batches[0].ChunkIDs[i])
 			}
-			if diffs := ValidateLLMChunkAgainstManifest(mc, ch, llm.Batching); len(diffs) > 0 {
+			canonical := buildLLMChunk(mc, llm.Batching.MaxExcerptLines, llm.Batching.MaxExcerptChars, maxLineChars)
+			if diffs := compareLLMChunkFields(canonical, ch, true); len(diffs) > 0 {
 				return fmt.Errorf("batch 1 chunk %q content mismatch with manifest: %s", ch.ChunkID, strings.Join(diffs, "; "))
 			}
+			expectedChars += estimateChunkChars(canonical)
 		}
 		var missingInline []string
 		for _, c := range m.Chunks {
@@ -534,6 +582,9 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		if len(missingInline) > 0 {
 			slices.Sort(missingInline)
 			return fmt.Errorf("manifest chunk_ids missing from single mode inline chunks: %v", missingInline)
+		}
+		if len(m.Chunks) > 0 && llm.Batching.Batches[0].EstimatedChars != expectedChars {
+			return fmt.Errorf("batch 1 estimated_chars (%d) does not match manifest projection (%d)", llm.Batching.Batches[0].EstimatedChars, expectedChars)
 		}
 		return nil
 	}
@@ -574,6 +625,7 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 	}
 	seenIndex := make(map[string]struct{}, len(llm.ChunkIndex))
 	maxLineChars := effectiveMaxLineChars(llm.Batching)
+	expectedBatchChars := make(map[int]int, len(llm.Batching.Batches))
 	for _, e := range llm.ChunkIndex {
 		mc, ok := chunkByID[e.ChunkID]
 		if !ok {
@@ -590,6 +642,7 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		if diffs := compareLLMChunkFields(canonical, chunkIndexEntryAsLLMChunk(e), false); len(diffs) > 0 {
 			return fmt.Errorf("batch %d chunk_index %q content mismatch with manifest: %s", e.BatchIndex, e.ChunkID, strings.Join(diffs, "; "))
 		}
+		expectedBatchChars[e.BatchIndex] += estimateChunkChars(canonical)
 	}
 	var missingIndex []string
 	for _, c := range m.Chunks {
@@ -600,6 +653,11 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 	if len(missingIndex) > 0 {
 		slices.Sort(missingIndex)
 		return fmt.Errorf("manifest chunk_ids missing from chunk_index: %v", missingIndex)
+	}
+	for _, b := range llm.Batching.Batches {
+		if b.EstimatedChars != expectedBatchChars[b.BatchIndex] {
+			return fmt.Errorf("batch %d estimated_chars (%d) does not match manifest projection (%d)", b.BatchIndex, b.EstimatedChars, expectedBatchChars[b.BatchIndex])
+		}
 	}
 	return nil
 }

@@ -970,3 +970,332 @@ func TestValidateBatchedArtifacts(t *testing.T) {
 		}
 	})
 }
+
+func TestTamperedBatchFileEstimatedCharsAndConstraints(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(bf *manifest.LLMBatchFile)
+		wantSub string
+	}{
+		{"estimated_chars", func(bf *manifest.LLMBatchFile) { bf.EstimatedChars++ }, "estimated_chars"},
+		{"allowed_chunk_ids_only", func(bf *manifest.LLMBatchFile) { bf.Constraints.AllowedChunkIDsOnly = false }, "constraints"},
+		{"require_all_chunks", func(bf *manifest.LLMBatchFile) { bf.Constraints.RequireAllChunks = false }, "constraints"},
+		{"no_line_numbers", func(bf *manifest.LLMBatchFile) { bf.Constraints.NoLineNumbers = false }, "constraints"},
+		{"no_duplicate_chunks", func(bf *manifest.LLMBatchFile) { bf.Constraints.NoDuplicateChunks = false }, "constraints"},
+		{"inferred_cross_batch_only", func(bf *manifest.LLMBatchFile) { bf.Constraints.InferredCrossBatchOnly = false }, "constraints"},
+		{"fail_on_batch_error", func(bf *manifest.LLMBatchFile) { bf.Constraints.FailOnBatchError = false }, "constraints"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			m, bundle := sampleBatchedBundle()
+			bf0 := bundle.Batches[0]
+			tc.mutate(&bf0)
+			writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File)), bf0)
+			writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bundle.Batches[1])
+			writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].SummaryFile)), validSummary1())
+			writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].SummaryFile)), validSummary2())
+
+			if errs, err := ValidateBatchInputFiles(m, bundle.Index, dir); err == nil {
+				t.Fatalf("ValidateBatchInputFiles: expected error for tampered %s, got nil", tc.name)
+			} else if !strings.Contains(strings.Join(errs, " | "), tc.wantSub) {
+				t.Errorf("ValidateBatchInputFiles: expected error containing %q, got %v", tc.wantSub, errs)
+			}
+
+			if _, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir); err == nil {
+				t.Fatalf("ValidateBatchedArtifacts: expected error for tampered %s, got nil", tc.name)
+			} else if !strings.Contains(strings.Join(errs, " | "), tc.wantSub) {
+				t.Errorf("ValidateBatchedArtifacts: expected error containing %q, got %v", tc.wantSub, errs)
+			}
+		})
+	}
+}
+
+func TestDuplicateJSONKeysInBatchSummaryAndInputFiles(t *testing.T) {
+	m, bundle := sampleBatchedBundle()
+	b1 := bundle.Index.Batching.Batches[0]
+
+	t.Run("summary duplicate keys", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			json    string
+			wantSub string
+		}{
+			{
+				name:    "top_level_duplicate_status",
+				json:    `{"schema_version":"1.0","batch_index":1,"total_batches":2,"status":"failed","status":"completed","chunks":[{"chunk_id":"c_0001","change_intent":"i","behavior_change":"b","potential_risks":[],"review_focus":[],"related_chunks_inferred":[],"uncertainties":[]}]}`,
+				wantSub: "duplicate JSON key",
+			},
+			{
+				name:    "nested_duplicate_chunk_id",
+				json:    `{"schema_version":"1.0","batch_index":1,"total_batches":2,"status":"completed","chunks":[{"chunk_id":"c_9999","chunk_id":"c_0001","change_intent":"i","behavior_change":"b","potential_risks":[],"review_focus":[],"related_chunks_inferred":[],"uncertainties":[]}]}`,
+				wantSub: "duplicate JSON key",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, errs, err := ValidateBatchSummary(m, b1, 2, []byte(tc.json))
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if !strings.Contains(strings.Join(errs, " | "), tc.wantSub) {
+					t.Errorf("expected error containing %q, got %v", tc.wantSub, errs)
+				}
+			})
+		}
+	})
+
+	t.Run("valid multi-chunk summary with same field names passes", func(t *testing.T) {
+		singleBatch := manifest.LLMBatch{
+			BatchIndex: 1,
+			ChunkCount: 2,
+			ChunkIDs:   []string{"c_0001", "c_0002"},
+		}
+		raw := `{"schema_version":"1.0","batch_index":1,"total_batches":1,"status":"completed","chunks":[
+			{"chunk_id":"c_0001","change_intent":"i1","behavior_change":"b1","potential_risks":[],"review_focus":[],"related_chunks_inferred":[],"uncertainties":[]},
+			{"chunk_id":"c_0002","change_intent":"i2","behavior_change":"b2","potential_risks":[],"review_focus":[],"related_chunks_inferred":[],"uncertainties":[]}
+		]}`
+		if _, errs, err := ValidateBatchSummary(m, singleBatch, 1, []byte(raw)); err != nil {
+			t.Fatalf("expected valid multi-chunk summary, got err=%v errs=%v", err, errs)
+		}
+	})
+
+	t.Run("batch input file duplicate keys", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			oldStr string
+			newStr string
+		}{
+			{
+				name:   "top_level_duplicate",
+				oldStr: `"schema_version": "1.0"`,
+				newStr: `"schema_version": "1.0", "schema_version": "1.0"`,
+			},
+			{
+				name:   "nested_duplicate_in_constraints",
+				oldStr: `"no_line_numbers": true`,
+				newStr: `"no_line_numbers": false, "no_line_numbers": true`,
+			},
+			{
+				name:   "nested_duplicate_in_chunks_0",
+				oldStr: `"chunk_id": "c_0001"`,
+				newStr: `"chunk_id": "c_9999", "chunk_id": "c_0001"`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				p0 := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File))
+				writeBatchFileJSON(t, p0, bundle.Batches[0])
+				raw, err := os.ReadFile(p0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(raw), tc.oldStr) {
+					t.Fatalf("test setup: %q not found in batch file JSON", tc.oldStr)
+				}
+				tampered := strings.Replace(string(raw), tc.oldStr, tc.newStr, 1)
+				if err := os.WriteFile(p0, []byte(tampered), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bundle.Batches[1])
+
+				errs, err := ValidateBatchInputFiles(m, bundle.Index, dir)
+				if err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				if !strings.Contains(strings.Join(errs, " | "), "duplicate JSON key") {
+					t.Errorf("expected duplicate JSON key error, got %v", errs)
+				}
+			})
+		}
+	})
+}
+
+func TestMultiBatchSimultaneousCorruption(t *testing.T) {
+	dir := t.TempDir()
+	m, bundle := sampleBatchedBundle()
+
+	bf0 := bundle.Batches[0]
+	bf0.Chunks = append([]manifest.LLMChunk(nil), bf0.Chunks...)
+	bf0.Chunks[0].Path = "corrupted_1.go"
+	bf1 := bundle.Batches[1]
+	bf1.Chunks = append([]manifest.LLMChunk(nil), bf1.Chunks...)
+	bf1.Chunks[0].Path = "corrupted_2.go"
+	writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File)), bf0)
+	writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bf1)
+
+	s1 := validSummary1()
+	s1.Status = BatchStatusFailed
+	s1.Error = "fail 1"
+	s1.Chunks = []BatchChunkSummary{}
+	s2 := validSummary2()
+	s2.Status = BatchStatusFailed
+	s2.Error = "fail 2"
+	s2.Chunks = []BatchChunkSummary{}
+	writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].SummaryFile)), s1)
+	writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].SummaryFile)), s2)
+
+	assertBoth := func(label string, errs []string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected errors, got nil", label)
+		}
+		joined := strings.Join(errs, " | ")
+		if !strings.Contains(joined, "batch 1") || !strings.Contains(joined, "batch 2") {
+			t.Errorf("%s: expected errors referencing both batch 1 and batch 2, got %v", label, errs)
+		}
+	}
+
+	errs, err := ValidateBatchInputFiles(m, bundle.Index, dir)
+	assertBoth("ValidateBatchInputFiles", errs, err)
+
+	_, errs, err = ValidateBatchedArtifacts(m, bundle.Index, dir)
+	assertBoth("ValidateBatchedArtifacts", errs, err)
+}
+
+func TestPartialBatchReadFailureContinuation(t *testing.T) {
+	dir := t.TempDir()
+	m, bundle := sampleBatchedBundle()
+
+	// Intentionally leave batch_001.json missing (do not write it).
+	// Tamper batch_002.json.
+	bf1 := bundle.Batches[1]
+	bf1.EstimatedChars += 42
+	writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bf1)
+
+	// Tamper both summaries.
+	s1 := validSummary1()
+	s1.Status = BatchStatusFailed
+	s1.Error = "batch 1 failed"
+	s1.Chunks = []BatchChunkSummary{}
+	s2 := validSummary2()
+	s2.Status = BatchStatusFailed
+	s2.Error = "batch 2 failed"
+	s2.Chunks = []BatchChunkSummary{}
+	writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].SummaryFile)), s1)
+	writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].SummaryFile)), s2)
+
+	assertBoth := func(label string, errs []string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: expected errors, got nil", label)
+		}
+		joined := strings.Join(errs, " | ")
+		if !strings.Contains(joined, "batch 1") || !strings.Contains(joined, "batch 2") {
+			t.Errorf("%s: expected errors from both batch 1 and batch 2, got %v", label, errs)
+		}
+	}
+
+	errs, err := ValidateBatchInputFiles(m, bundle.Index, dir)
+	assertBoth("ValidateBatchInputFiles", errs, err)
+
+	_, errs, err = ValidateAllBatchSummaries(m, bundle.Index, dir)
+	assertBoth("ValidateAllBatchSummaries", errs, err)
+
+	_, errs, err = ValidateBatchedArtifacts(m, bundle.Index, dir)
+	assertBoth("ValidateBatchedArtifacts", errs, err)
+}
+
+func TestCustomMaxLineCharsUnicodeEndToEnd(t *testing.T) {
+	m := manifest.Manifest{
+		SchemaVersion: "1.0",
+		Repository:    manifest.RepositoryInfo{Scope: "worktree", Languages: []string{"go"}},
+		Stats:         manifest.Stats{FilesTotal: 2, ChunksTotal: 2},
+		Chunks: []manifest.Chunk{
+			{
+				ID:            "c_0001",
+				Path:          "types.go",
+				Language:      "go",
+				Kind:          "type",
+				ChangeType:    "modified",
+				MappingStatus: manifest.MappingExact,
+				DiffHunks: []manifest.DiffHunk{
+					{Lines: []manifest.DiffLine{{Type: "added", Code: strings.Repeat("你🚀", 25)}}},
+				},
+			},
+			{
+				ID:            "c_0002",
+				Path:          "handler.go",
+				Language:      "go",
+				Kind:          "function",
+				ChangeType:    "modified",
+				MappingStatus: manifest.MappingExact,
+				DiffHunks: []manifest.DiffHunk{
+					{Lines: []manifest.DiffLine{{Type: "added", Code: strings.Repeat("好🎉", 25)}}},
+				},
+			},
+		},
+	}
+
+	bundle := manifest.BuildLLMInput(m, manifest.LLMInputOptions{
+		BatchSize:     1,
+		MaxBatchChars: 10000,
+		MaxLineChars:  20,
+	})
+	if bundle.Index.Mode != manifest.LLMModeBatched || len(bundle.Batches) != 2 {
+		t.Fatalf("expected batched mode with 2 batches, got mode=%s batches=%d", bundle.Index.Mode, len(bundle.Batches))
+	}
+
+	dir := t.TempDir()
+	for i, bf := range bundle.Batches {
+		writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[i].File)), bf)
+	}
+	writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].SummaryFile)), validSummary1())
+	writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].SummaryFile)), validSummary2())
+
+	if errs, err := ValidateBatchInputFiles(m, bundle.Index, dir); err != nil {
+		t.Fatalf("ValidateBatchInputFiles failed: err=%v errs=%v", err, errs)
+	}
+	if _, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir); err != nil {
+		t.Fatalf("ValidateBatchedArtifacts failed: err=%v errs=%v", err, errs)
+	}
+}
+
+func TestSingleModeBoundaryReturnsNil(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name string
+		m    manifest.Manifest
+	}{
+		{
+			name: "zero_chunks",
+			m: manifest.Manifest{
+				SchemaVersion: "1.0",
+				Repository:    manifest.RepositoryInfo{Scope: "worktree", Languages: []string{}},
+				Stats:         manifest.Stats{},
+				Chunks:        nil,
+			},
+		},
+		{
+			name: "one_chunk_single_mode",
+			m: manifest.Manifest{
+				SchemaVersion: "1.0",
+				Repository:    manifest.RepositoryInfo{Scope: "worktree", Languages: []string{"go"}},
+				Stats:         manifest.Stats{FilesTotal: 1, ChunksTotal: 1},
+				Chunks: []manifest.Chunk{
+					{ID: "c_0001", Path: "a.go", Language: "go", Kind: "function", ChangeType: "modified", MappingStatus: manifest.MappingExact},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := manifest.BuildLLMInput(tc.m, manifest.LLMInputOptions{})
+			if bundle.Index.Mode != manifest.LLMModeSingle {
+				t.Fatalf("expected single mode, got %q", bundle.Index.Mode)
+			}
+			if errs, err := ValidateBatchInputFiles(tc.m, bundle.Index, dir); err != nil || errs != nil {
+				t.Errorf("ValidateBatchInputFiles = (%v, %v), want (nil, nil)", errs, err)
+			}
+			if summaries, errs, err := ValidateAllBatchSummaries(tc.m, bundle.Index, dir); err != nil || errs != nil || summaries != nil {
+				t.Errorf("ValidateAllBatchSummaries = (%v, %v, %v), want (nil, nil, nil)", summaries, errs, err)
+			}
+			if summaries, errs, err := ValidateBatchedArtifacts(tc.m, bundle.Index, dir); err != nil || errs != nil || summaries != nil {
+				t.Errorf("ValidateBatchedArtifacts = (%v, %v, %v), want (nil, nil, nil)", summaries, errs, err)
+			}
+		})
+	}
+}

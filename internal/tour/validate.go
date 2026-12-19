@@ -1,11 +1,8 @@
 package tour
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 
 	"github.com/codetour/codetour/internal/manifest"
@@ -15,15 +12,10 @@ import (
 // Validate strictly verifies tourJSON against JSON Schema AND all anti-hallucination
 // business constraints derived from manifest.Manifest.
 func Validate(m manifest.Manifest, tourJSON []byte) (*Tour, []string, error) {
-	// 1. Strict JSON decode (reject incomplete/malformed JSON, unknown fields, trailing data).
-	dec := json.NewDecoder(bytes.NewReader(tourJSON))
-	dec.DisallowUnknownFields()
+	// 1. Strict JSON decode (reject incomplete/malformed JSON, unknown fields, trailing data, duplicate keys).
 	var t Tour
-	if err := dec.Decode(&t); err != nil {
+	if err := schema.DecodeStrictJSON(tourJSON, &t); err != nil {
 		return nil, []string{fmt.Sprintf("JSON syntax/field error: %v", err)}, errors.New("tour validation failed")
-	}
-	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return nil, []string{"unexpected trailing content after JSON object"}, errors.New("tour validation failed")
 	}
 
 	var errs []string
