@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codetour.local/schemas/llm-input.schema.json",
+  "title": "CodeTour LLM Input",
+  "type": "object",
+  "required": ["schema_version", "task", "repository", "stats", "batching", "chunks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "task": { "type": "string", "const": "organize_code_review_tour" },
+    "repository": {
+      "type": "object",
+      "required": ["languages"],
+      "additionalProperties": false,
+      "properties": {
+        "languages": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "required": ["files_total", "chunks_total", "binary_files", "unsupported_files"],
+      "additionalProperties": false,
+      "properties": {
+        "files_total": { "type": "integer", "minimum": 0 },
+        "chunks_total": { "type": "integer", "minimum": 0 },
+        "binary_files": { "type": "integer", "minimum": 0 },
+        "unsupported_files": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "batching": {
+      "type": "object",
+      "required": ["total_batches", "batch_size", "batches"],
+      "additionalProperties": false,
+      "properties": {
+        "total_batches": { "type": "integer", "minimum": 0 },
+        "batch_size": { "type": "integer", "minimum": 1 },
+        "batches": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["batch_index", "chunk_ids"],
+            "additionalProperties": false,
+            "properties": {
+              "batch_index": { "type": "integer", "minimum": 1 },
+              "chunk_ids": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "^c_[0-9]{4,}$" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "chunks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["chunk_id", "path", "language", "kind", "change_type", "mapping_status", "is_binary", "truncated", "total_diff_lines", "diff_excerpt"],
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
+          "path": { "type": "string", "minLength": 1 },
+          "old_path": { "type": "string" },
+          "language": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["function", "method", "class", "interface", "type", "variable", "import", "module", "hunk", "file"]
+          },
+          "symbol": { "type": "string" },
+          "change_type": { "type": "string", "enum": ["added", "modified", "deleted", "renamed"] },
+          "mapping_status": { "type": "string", "enum": ["exact", "fallback", "unavailable"] },
+          "is_binary": { "type": "boolean" },
+          "truncated": { "type": "boolean" },
+          "total_diff_lines": { "type": "integer", "minimum": 0 },
+          "diff_excerpt": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["type", "code"],
+              "additionalProperties": false,
+              "properties": {
+                "type": { "type": "string", "enum": ["context", "added", "removed"] },
+                "code": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

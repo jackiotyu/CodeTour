@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codetour.local/schemas/chunk-manifest.schema.json",
+  "title": "CodeTour Chunk Manifest",
+  "type": "object",
+  "required": ["schema_version", "generated_at", "repository", "stats", "files", "chunks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "generated_at": { "type": "string", "minLength": 1 },
+    "repository": {
+      "type": "object",
+      "required": ["scope", "languages"],
+      "additionalProperties": false,
+      "properties": {
+        "branch": { "type": "string" },
+        "scope": { "type": "string", "enum": ["worktree", "staged", "base"] },
+        "base_ref": { "type": "string" },
+        "base_commit": { "type": "string" },
+        "head_commit": { "type": "string" },
+        "languages": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "stats": {
+      "type": "object",
+      "required": ["files_total", "chunks_total", "exact_chunks", "fallback_chunks", "unavailable_chunks", "binary_files", "unsupported_files"],
+      "additionalProperties": false,
+      "properties": {
+        "files_total": { "type": "integer", "minimum": 0 },
+        "chunks_total": { "type": "integer", "minimum": 0 },
+        "exact_chunks": { "type": "integer", "minimum": 0 },
+        "fallback_chunks": { "type": "integer", "minimum": 0 },
+        "unavailable_chunks": { "type": "integer", "minimum": 0 },
+        "binary_files": { "type": "integer", "minimum": 0 },
+        "unsupported_files": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "language", "change_type", "is_binary", "is_untracked", "ast_supported"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "old_path": { "type": "string" },
+          "language": { "type": "string" },
+          "change_type": { "type": "string", "enum": ["added", "modified", "deleted", "renamed"] },
+          "is_binary": { "type": "boolean" },
+          "is_untracked": { "type": "boolean" },
+          "ast_supported": { "type": "boolean" },
+          "oversized": { "type": "boolean" },
+          "parse_error": { "type": "string" },
+          "chunk_count": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "chunks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["chunk_id", "path", "language", "kind", "change_type", "mapping_status", "is_binary", "truncated", "location", "diff_hunks"],
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
+          "path": { "type": "string", "minLength": 1 },
+          "old_path": { "type": "string" },
+          "language": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["function", "method", "class", "interface", "type", "variable", "import", "module", "hunk", "file"]
+          },
+          "symbol": { "type": "string" },
+          "change_type": { "type": "string", "enum": ["added", "modified", "deleted", "renamed"] },
+          "mapping_status": { "type": "string", "enum": ["exact", "fallback", "unavailable"] },
+          "mapping_reason": { "type": "string" },
+          "is_binary": { "type": "boolean" },
+          "truncated": { "type": "boolean" },
+          "location": { "$ref": "#/$defs/chunkLocation" },
+          "ast_location": { "$ref": "#/$defs/chunkLocation" },
+          "hunk_locations": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/chunkLocation" }
+          },
+          "diff_hunks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["old_start", "old_count", "new_start", "new_count", "lines"],
+              "additionalProperties": false,
+              "properties": {
+                "header": { "type": "string" },
+                "old_start": { "type": "integer", "minimum": 0 },
+                "old_count": { "type": "integer", "minimum": 0 },
+                "new_start": { "type": "integer", "minimum": 0 },
+                "new_count": { "type": "integer", "minimum": 0 },
+                "lines": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["type", "code"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "type": { "type": "string", "enum": ["context", "added", "removed"] },
+                      "old_line": { "type": "integer", "minimum": 0 },
+                      "new_line": { "type": "integer", "minimum": 0 },
+                      "code": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sourceLocation": {
+      "type": "object",
+      "required": ["path", "start_line", "end_line"],
+      "additionalProperties": false,
+      "properties": {
+        "path": { "type": "string", "minLength": 1 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "chunkLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "old": { "$ref": "#/$defs/sourceLocation" },
+        "new": { "$ref": "#/$defs/sourceLocation" }
+      }
+    }
+  }
+}

@@ -1,0 +1,15 @@
+# Built binaries
+/codetour
+/bin/
+
+# Runtime output
+/.codetour/
+
+# Frontend dependencies & temporary dist (built singlefile lives in internal/report/dist/)
+/web/node_modules/
+/web/dist/
+
+# Misc
+.DS_Store
+*.out
+*.test
