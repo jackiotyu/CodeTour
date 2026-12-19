@@ -2,7 +2,12 @@ package manifest
 
 import "github.com/codetour/codetour/internal/git"
 
-const SchemaVersion = "1.0"
+const (
+	SchemaVersion = "1.0"
+
+	LLMModeSingle  = "single"
+	LLMModeBatched = "batched"
+)
 
 // MappingStatus describes how accurately a Chunk maps to current source locations.
 type MappingStatus string
@@ -130,13 +135,28 @@ type FreshnessReport struct {
 }
 
 // LLMInput is the line-number-free semantic input given to the coding agent.
+// In "single" mode it includes Chunks directly; in "batched" mode it contains only
+// lightweight metadata, ChunkIndex, and batch file references (no diff excerpts).
 type LLMInput struct {
-	SchemaVersion string        `json:"schema_version"`
-	Task          string        `json:"task"`
-	Repository    LLMRepository `json:"repository"`
-	Stats         LLMStats      `json:"stats"`
-	Batching      LLMBatching   `json:"batching"`
-	Chunks        []LLMChunk    `json:"chunks"`
+	SchemaVersion string               `json:"schema_version"`
+	Task          string               `json:"task"`
+	Mode          string               `json:"mode"`
+	Repository    LLMRepository        `json:"repository"`
+	Stats         LLMStats             `json:"stats"`
+	Constraints   LLMConstraints       `json:"constraints"`
+	Batching      LLMBatching          `json:"batching"`
+	ChunkIndex    []LLMChunkIndexEntry `json:"chunk_index,omitempty"`
+	Chunks        []LLMChunk           `json:"chunks,omitempty"`
+}
+
+// LLMConstraints records explicit analysis rules passed to both single and batched flows.
+type LLMConstraints struct {
+	AllowedChunkIDsOnly    bool `json:"allowed_chunk_ids_only"`
+	RequireAllChunks       bool `json:"require_all_chunks"`
+	NoLineNumbers          bool `json:"no_line_numbers"`
+	NoDuplicateChunks      bool `json:"no_duplicate_chunks"`
+	InferredCrossBatchOnly bool `json:"inferred_cross_batch_only"`
+	FailOnBatchError       bool `json:"fail_on_batch_error"`
 }
 
 type LLMRepository struct {
@@ -151,14 +171,58 @@ type LLMStats struct {
 }
 
 type LLMBatching struct {
-	TotalBatches int        `json:"total_batches"`
-	BatchSize    int        `json:"batch_size"`
-	Batches      []LLMBatch `json:"batches"`
+	TotalBatches      int        `json:"total_batches"`
+	MaxChunksPerBatch int        `json:"max_chunks_per_batch"`
+	MaxCharsPerBatch  int        `json:"max_chars_per_batch"`
+	MaxExcerptLines   int        `json:"max_excerpt_lines"`
+	MaxExcerptChars   int        `json:"max_excerpt_chars"`
+	Batches           []LLMBatch `json:"batches"`
 }
 
 type LLMBatch struct {
-	BatchIndex int      `json:"batch_index"`
-	ChunkIDs   []string `json:"chunk_ids"`
+	BatchIndex     int      `json:"batch_index"`
+	File           string   `json:"file,omitempty"`
+	SummaryFile    string   `json:"summary_file,omitempty"`
+	ChunkCount     int      `json:"chunk_count"`
+	EstimatedChars int      `json:"estimated_chars"`
+	ChunkIDs       []string `json:"chunk_ids"`
+}
+
+// LLMChunkIndexEntry is the excerpt-free global index record for batched mode.
+type LLMChunkIndexEntry struct {
+	ChunkID        string        `json:"chunk_id"`
+	BatchIndex     int           `json:"batch_index"`
+	Path           string        `json:"path"`
+	OldPath        string        `json:"old_path,omitempty"`
+	Language       string        `json:"language"`
+	Kind           string        `json:"kind"`
+	Symbol         string        `json:"symbol,omitempty"`
+	ChangeType     string        `json:"change_type"`
+	MappingStatus  MappingStatus `json:"mapping_status"`
+	IsBinary       bool          `json:"is_binary"`
+	Truncated      bool          `json:"truncated"`
+	TotalDiffLines int           `json:"total_diff_lines"`
+	ExcerptChars   int           `json:"excerpt_chars"`
+}
+
+// LLMBatchFile is the standalone payload written to batches/batch_NNN.json in batched mode.
+type LLMBatchFile struct {
+	SchemaVersion  string         `json:"schema_version"`
+	Task           string         `json:"task"`
+	BatchIndex     int            `json:"batch_index"`
+	TotalBatches   int            `json:"total_batches"`
+	SummaryFile    string         `json:"summary_file"`
+	ChunkCount     int            `json:"chunk_count"`
+	EstimatedChars int            `json:"estimated_chars"`
+	ChunkIDs       []string       `json:"chunk_ids"`
+	Constraints    LLMConstraints `json:"constraints"`
+	Chunks         []LLMChunk     `json:"chunks"`
+}
+
+// LLMInputBundle holds the global llm-input index plus optional per-batch payload files.
+type LLMInputBundle struct {
+	Index   LLMInput
+	Batches []LLMBatchFile
 }
 
 type LLMDiffLine struct {
@@ -178,5 +242,6 @@ type LLMChunk struct {
 	IsBinary       bool          `json:"is_binary"`
 	Truncated      bool          `json:"truncated"`
 	TotalDiffLines int           `json:"total_diff_lines"`
+	ExcerptChars   int           `json:"excerpt_chars"`
 	DiffExcerpt    []LLMDiffLine `json:"diff_excerpt"`
 }

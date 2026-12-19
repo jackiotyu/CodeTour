@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codetour.local/schemas/batch-summary.schema.json",
+  "title": "CodeTour Batch Analysis Summary",
+  "type": "object",
+  "required": ["schema_version", "batch_index", "total_batches", "status", "chunks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "batch_index": { "type": "integer", "minimum": 1 },
+    "total_batches": { "type": "integer", "minimum": 1 },
+    "status": { "type": "string", "enum": ["completed", "failed"] },
+    "error": { "type": "string", "minLength": 1 },
+    "batch_notes": { "type": "string" },
+    "chunks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "chunk_id",
+          "change_intent",
+          "behavior_change",
+          "potential_risks",
+          "review_focus",
+          "related_chunks_inferred",
+          "uncertainties"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
+          "change_intent": { "type": "string", "minLength": 1 },
+          "behavior_change": { "type": "string", "minLength": 1 },
+          "potential_risks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["severity", "category", "summary", "suggested_check", "confidence"],
+              "additionalProperties": false,
+              "properties": {
+                "severity": { "type": "string", "enum": ["high", "medium", "low"] },
+                "category": {
+                  "type": "string",
+                  "enum": ["correctness", "security", "compatibility", "performance", "maintainability", "testing", "other"]
+                },
+                "summary": { "type": "string", "minLength": 1 },
+                "suggested_check": { "type": "string", "minLength": 1 },
+                "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+              }
+            }
+          },
+          "review_focus": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "related_chunks_inferred": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["relation", "basis", "confidence"],
+              "additionalProperties": false,
+              "anyOf": [
+                { "required": ["target_chunk_id"] },
+                { "required": ["target_hint"] }
+              ],
+              "properties": {
+                "target_chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
+                "target_hint": { "type": "string", "minLength": 1 },
+                "relation": { "type": "string", "minLength": 1 },
+                "basis": { "type": "string", "const": "inferred" },
+                "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+              }
+            }
+          },
+          "uncertainties": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "status": { "const": "failed" } },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["error"]
+      }
+    },
+    {
+      "if": {
+        "properties": { "status": { "const": "completed" } },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "chunks": { "minItems": 1 }
+        }
+      }
+    }
+  ]
+}

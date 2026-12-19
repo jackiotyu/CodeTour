@@ -10,11 +10,13 @@ import (
 )
 
 var (
-	once             sync.Once
-	compileErr       error
-	manifestSchema   *jsonschema.Schema
-	llmInputSchema   *jsonschema.Schema
-	tourOutputSchema *jsonschema.Schema
+	once               sync.Once
+	compileErr         error
+	manifestSchema     *jsonschema.Schema
+	llmInputSchema     *jsonschema.Schema
+	llmBatchSchema     *jsonschema.Schema
+	batchSummarySchema *jsonschema.Schema
+	tourOutputSchema   *jsonschema.Schema
 )
 
 func initSchemas() {
@@ -24,6 +26,14 @@ func initSchemas() {
 			return
 		}
 		llmInputSchema, compileErr = compileOne("llm-input.schema.json")
+		if compileErr != nil {
+			return
+		}
+		llmBatchSchema, compileErr = compileOne("llm-batch.schema.json")
+		if compileErr != nil {
+			return
+		}
+		batchSummarySchema, compileErr = compileOne("batch-summary.schema.json")
 		if compileErr != nil {
 			return
 		}
@@ -80,6 +90,24 @@ func ValidateLLMInput(data []byte) error {
 		return compileErr
 	}
 	return validateWith(llmInputSchema, data)
+}
+
+// ValidateLLMBatch checks a batch input JSON file against llm-batch.schema.json.
+func ValidateLLMBatch(data []byte) error {
+	initSchemas()
+	if compileErr != nil {
+		return compileErr
+	}
+	return validateWith(llmBatchSchema, data)
+}
+
+// ValidateBatchSummary checks a Stage 1 batch summary JSON file against batch-summary.schema.json.
+func ValidateBatchSummary(data []byte) error {
+	initSchemas()
+	if compileErr != nil {
+		return compileErr
+	}
+	return validateWith(batchSummarySchema, data)
 }
 
 // ValidateTour checks tour JSON against tour-output.schema.json.

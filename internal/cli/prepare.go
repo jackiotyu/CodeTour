@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 
 	"github.com/codetour/codetour/internal/chunk"
@@ -20,8 +21,10 @@ func runPrepare(args []string, stdout, stderr io.Writer) int {
 	baseRef := fs.String("base", "", "compare against base git ref (includes working tree and untracked files)")
 	outDir := fs.String("out", filepath.Join(".codetour", "current"), "output directory")
 	repoDir := fs.String("repo", ".", "path inside the git repository")
-	maxExcerptLines := fs.Int("max-excerpt-lines", manifest.DefaultMaxExcerptLines, "max diff lines per chunk in llm-input.json")
-	batchSize := fs.Int("batch-size", manifest.DefaultBatchSize, "number of chunks per batch in llm-input.json")
+	maxExcerptLines := fs.Int("max-excerpt-lines", manifest.DefaultMaxExcerptLines, "max diff lines per chunk in LLM excerpts")
+	maxExcerptChars := fs.Int("max-excerpt-chars", manifest.DefaultMaxExcerptChars, "max chars per chunk excerpt in LLM input")
+	batchSize := fs.Int("batch-size", manifest.DefaultBatchSize, "max number of chunks per batch")
+	maxBatchChars := fs.Int("max-batch-chars", manifest.DefaultMaxBatchChars, "max estimated chars per batch")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -49,9 +52,11 @@ func runPrepare(args []string, stdout, stderr io.Writer) int {
 
 	snap := manifest.BuildSnapshot(res)
 	m := chunk.BuildManifest(res)
-	llm := manifest.BuildLLMInput(m, manifest.LLMInputOptions{
+	bundle := manifest.BuildLLMInput(m, manifest.LLMInputOptions{
 		MaxExcerptLines: *maxExcerptLines,
+		MaxExcerptChars: *maxExcerptChars,
 		BatchSize:       *batchSize,
+		MaxBatchChars:   *maxBatchChars,
 	})
 
 	snapBytes, err := marshalPretty(snap)
@@ -68,13 +73,41 @@ func runPrepare(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: generated manifest failed schema validation: %v\n", err)
 		return 1
 	}
-	llmBytes, err := marshalPretty(llm)
+	llmBytes, err := marshalPretty(bundle.Index)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: marshal llm-input: %v\n", err)
 		return 1
 	}
 	if err := schema.ValidateLLMInput(llmBytes); err != nil {
 		fmt.Fprintf(stderr, "error: generated llm-input failed schema validation: %v\n", err)
+		return 1
+	}
+	if err := manifest.ValidateBatchAllocation(m, bundle); err != nil {
+		fmt.Fprintf(stderr, "error: batch allocation validation failed: %v\n", err)
+		return 1
+	}
+
+	batchPayloads := make([][]byte, 0, len(bundle.Batches))
+	for _, bf := range bundle.Batches {
+		bb, err := marshalPretty(bf)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: marshal batch %d: %v\n", bf.BatchIndex, err)
+			return 1
+		}
+		if err := schema.ValidateLLMBatch(bb); err != nil {
+			fmt.Fprintf(stderr, "error: generated batch %d failed schema validation: %v\n", bf.BatchIndex, err)
+			return 1
+		}
+		batchPayloads = append(batchPayloads, bb)
+	}
+
+	// Clean stale batch inputs and summaries only after collection and validation succeed.
+	if err := os.RemoveAll(filepath.Join(*outDir, "batches")); err != nil {
+		fmt.Fprintf(stderr, "error: clean stale batches directory: %v\n", err)
+		return 1
+	}
+	if err := os.RemoveAll(filepath.Join(*outDir, "batch-summaries")); err != nil {
+		fmt.Fprintf(stderr, "error: clean stale batch-summaries directory: %v\n", err)
 		return 1
 	}
 
@@ -91,29 +124,10 @@ func runPrepare(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	// Write explicit batch files when diff exceeds a single batch.
-	if llm.Batching.TotalBatches > 1 {
-		chunkByID := make(map[string]manifest.LLMChunk, len(llm.Chunks))
-		for _, c := range llm.Chunks {
-			chunkByID[c.ChunkID] = c
-		}
-		for _, b := range llm.Batching.Batches {
-			batchChunks := make([]manifest.LLMChunk, 0, len(b.ChunkIDs))
-			for _, id := range b.ChunkIDs {
-				batchChunks = append(batchChunks, chunkByID[id])
-			}
-			batchPayload := map[string]any{
-				"schema_version": llm.SchemaVersion,
-				"batch_index":    b.BatchIndex,
-				"total_batches":  llm.Batching.TotalBatches,
-				"chunks":         batchChunks,
-			}
-			bb, err := marshalPretty(batchPayload)
-			if err != nil {
-				fmt.Fprintf(stderr, "error: marshal batch %d: %v\n", b.BatchIndex, err)
-				return 1
-			}
-			batchPath := filepath.Join(*outDir, "batches", fmt.Sprintf("batch_%03d.json", b.BatchIndex))
+	if bundle.Index.Mode == manifest.LLMModeBatched {
+		for i, bb := range batchPayloads {
+			rel := filepath.FromSlash(bundle.Index.Batching.Batches[i].File)
+			batchPath := filepath.Join(*outDir, rel)
 			if err := writeJSONFile(batchPath, bb); err != nil {
 				fmt.Fprintf(stderr, "error: write %s: %v\n", batchPath, err)
 				return 1
@@ -121,7 +135,7 @@ func runPrepare(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	fmt.Fprintf(stdout, "CodeTour prepared %d file(s), %d chunk(s) (exact: %d, fallback: %d, unavailable: %d, binary: %d, unsupported: %d)\nOutput: %s\n",
+	fmt.Fprintf(stdout, "CodeTour prepared %d file(s), %d chunk(s) (exact: %d, fallback: %d, unavailable: %d, binary: %d, unsupported: %d)\nMode: %s\nOutput: %s\n",
 		m.Stats.FilesTotal,
 		m.Stats.ChunksTotal,
 		m.Stats.ExactChunks,
@@ -129,10 +143,11 @@ func runPrepare(args []string, stdout, stderr io.Writer) int {
 		m.Stats.UnavailableChunks,
 		m.Stats.BinaryFiles,
 		m.Stats.UnsupportedFiles,
+		bundle.Index.Mode,
 		*outDir,
 	)
-	if llm.Batching.TotalBatches > 1 {
-		fmt.Fprintf(stdout, "Batches: %d (written to %s)\n", llm.Batching.TotalBatches, filepath.Join(*outDir, "batches"))
+	if bundle.Index.Mode == manifest.LLMModeBatched {
+		fmt.Fprintf(stdout, "Batches: %d (written to %s)\n", bundle.Index.Batching.TotalBatches, filepath.Join(*outDir, "batches"))
 	}
 	return 0
 }

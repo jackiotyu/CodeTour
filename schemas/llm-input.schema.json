@@ -3,11 +3,12 @@
   "$id": "https://codetour.local/schemas/llm-input.schema.json",
   "title": "CodeTour LLM Input",
   "type": "object",
-  "required": ["schema_version", "task", "repository", "stats", "batching", "chunks"],
+  "required": ["schema_version", "task", "mode", "repository", "stats", "constraints", "batching"],
   "additionalProperties": false,
   "properties": {
     "schema_version": { "type": "string", "const": "1.0" },
     "task": { "type": "string", "const": "organize_code_review_tour" },
+    "mode": { "type": "string", "enum": ["single", "batched"] },
     "repository": {
       "type": "object",
       "required": ["languages"],
@@ -30,23 +31,58 @@
         "unsupported_files": { "type": "integer", "minimum": 0 }
       }
     },
+    "constraints": {
+      "type": "object",
+      "required": [
+        "allowed_chunk_ids_only",
+        "require_all_chunks",
+        "no_line_numbers",
+        "no_duplicate_chunks",
+        "inferred_cross_batch_only",
+        "fail_on_batch_error"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "allowed_chunk_ids_only": { "type": "boolean" },
+        "require_all_chunks": { "type": "boolean" },
+        "no_line_numbers": { "type": "boolean" },
+        "no_duplicate_chunks": { "type": "boolean" },
+        "inferred_cross_batch_only": { "type": "boolean" },
+        "fail_on_batch_error": { "type": "boolean" }
+      }
+    },
     "batching": {
       "type": "object",
-      "required": ["total_batches", "batch_size", "batches"],
+      "required": [
+        "total_batches",
+        "max_chunks_per_batch",
+        "max_chars_per_batch",
+        "max_excerpt_lines",
+        "max_excerpt_chars",
+        "batches"
+      ],
       "additionalProperties": false,
       "properties": {
         "total_batches": { "type": "integer", "minimum": 0 },
-        "batch_size": { "type": "integer", "minimum": 1 },
+        "max_chunks_per_batch": { "type": "integer", "minimum": 1 },
+        "max_chars_per_batch": { "type": "integer", "minimum": 1 },
+        "max_excerpt_lines": { "type": "integer", "minimum": 1 },
+        "max_excerpt_chars": { "type": "integer", "minimum": 1 },
         "batches": {
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["batch_index", "chunk_ids"],
+            "required": ["batch_index", "chunk_count", "estimated_chars", "chunk_ids"],
             "additionalProperties": false,
             "properties": {
               "batch_index": { "type": "integer", "minimum": 1 },
+              "file": { "type": "string", "minLength": 1 },
+              "summary_file": { "type": "string", "minLength": 1 },
+              "chunk_count": { "type": "integer", "minimum": 1 },
+              "estimated_chars": { "type": "integer", "minimum": 0 },
               "chunk_ids": {
                 "type": "array",
+                "minItems": 1,
                 "items": { "type": "string", "pattern": "^c_[0-9]{4,}$" }
               }
             }
@@ -54,11 +90,61 @@
         }
       }
     },
+    "chunk_index": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "chunk_id",
+          "batch_index",
+          "path",
+          "language",
+          "kind",
+          "change_type",
+          "mapping_status",
+          "is_binary",
+          "truncated",
+          "total_diff_lines",
+          "excerpt_chars"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
+          "batch_index": { "type": "integer", "minimum": 1 },
+          "path": { "type": "string", "minLength": 1 },
+          "old_path": { "type": "string" },
+          "language": { "type": "string" },
+          "kind": {
+            "type": "string",
+            "enum": ["function", "method", "class", "interface", "type", "variable", "import", "module", "hunk", "file"]
+          },
+          "symbol": { "type": "string" },
+          "change_type": { "type": "string", "enum": ["added", "modified", "deleted", "renamed"] },
+          "mapping_status": { "type": "string", "enum": ["exact", "fallback", "unavailable"] },
+          "is_binary": { "type": "boolean" },
+          "truncated": { "type": "boolean" },
+          "total_diff_lines": { "type": "integer", "minimum": 0 },
+          "excerpt_chars": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
     "chunks": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["chunk_id", "path", "language", "kind", "change_type", "mapping_status", "is_binary", "truncated", "total_diff_lines", "diff_excerpt"],
+        "required": [
+          "chunk_id",
+          "path",
+          "language",
+          "kind",
+          "change_type",
+          "mapping_status",
+          "is_binary",
+          "truncated",
+          "total_diff_lines",
+          "excerpt_chars",
+          "diff_excerpt"
+        ],
         "additionalProperties": false,
         "properties": {
           "chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
@@ -75,6 +161,7 @@
           "is_binary": { "type": "boolean" },
           "truncated": { "type": "boolean" },
           "total_diff_lines": { "type": "integer", "minimum": 0 },
+          "excerpt_chars": { "type": "integer", "minimum": 0 },
           "diff_excerpt": {
             "type": "array",
             "items": {
@@ -90,5 +177,51 @@
         }
       }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "mode": { "const": "batched" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "required": ["chunk_index"],
+        "not": { "required": ["chunks"] },
+        "properties": {
+          "batching": {
+            "properties": {
+              "batches": {
+                "items": {
+                  "required": ["file", "summary_file"]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "mode": { "const": "single" } },
+        "required": ["mode"]
+      },
+      "then": {
+        "not": { "required": ["chunk_index"] },
+        "if": {
+          "properties": {
+            "batching": {
+              "properties": {
+                "total_batches": { "minimum": 1 }
+              },
+              "required": ["total_batches"]
+            }
+          },
+          "required": ["batching"]
+        },
+        "then": {
+          "required": ["chunks"]
+        }
+      }
+    }
+  ]
 }

@@ -74,7 +74,9 @@ Generated artifacts live in `.codetour/current/`:
 
 - `snapshot.json` — Git ref, HEAD commit, and SHA-256 file fingerprints for stale detection.
 - `manifest.json` — Authoritative chunks, diff hunks, and exact/fallback/unavailable source locations.
-- `llm-input.json` — Line-number-free semantic input with explicit batching (`batches/batch_NNN.json` when large).
+- `llm-input.json` — Line-number-free semantic input: single-file with inline chunks for small diffs, or lightweight global index (metadata + `chunk_index` + batch references, no duplicate source excerpts) for large diffs.
+- `batches/batch_NNN.json` — Per-batch chunk payloads generated when a diff exceeds single-batch chunk or character limits.
+- `batch-summaries/batch_NNN.summary.json` — Stage 1 lightweight batch analysis summaries (with inferred-only cross-batch links) consumed by Stage 2 global orchestration and verified by `codetour validate` / `codetour render`.
 - `tour.json` — Agent-generated narrative grouping chunks and grounded review risks.
 - `report.html` — Single self-contained HTML file (no CDN, no Node.js, no local server required).
 
