@@ -2,7 +2,11 @@ package manifest
 
 import (
 	"fmt"
+	"io/fs"
+	"path"
+	"path/filepath"
 	"sort"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -209,26 +213,88 @@ func BuildLLMInput(m Manifest, opts LLMInputOptions) LLMInputBundle {
 	}
 }
 
-// ValidateBatchAllocation verifies that every manifest chunk is assigned to exactly one batch,
-// no duplicates or unknown IDs exist, and batched mode never embeds full excerpts in the global index.
-func ValidateBatchAllocation(m Manifest, bundle LLMInputBundle) error {
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// ValidateArtifactRelPath validates a relative artifact path (such as batch or summary files)
+// across both Unix and Windows conventions and returns the cleaned slash-separated path.
+func ValidateArtifactRelPath(rel string) (string, error) {
+	if rel == "" {
+		return "", fmt.Errorf("artifact path must not be empty")
+	}
+	if strings.ContainsRune(rel, 0) {
+		return "", fmt.Errorf("artifact path %q contains NUL byte", rel)
+	}
+	if strings.ContainsRune(rel, '\\') {
+		return "", fmt.Errorf("artifact path %q must not contain backslashes", rel)
+	}
+	if strings.HasPrefix(rel, "/") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("artifact path %q must be relative", rel)
+	}
+	if len(rel) >= 2 && isASCIIAlpha(rel[0]) && rel[1] == ':' {
+		return "", fmt.Errorf("artifact path %q must not include a Windows drive prefix", rel)
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("artifact path %q must not contain '..' segment", rel)
+		}
+	}
+	cleaned := path.Clean(rel)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("artifact path %q is not a valid relative file path", rel)
+	}
+	if !fs.ValidPath(cleaned) {
+		return "", fmt.Errorf("artifact path %q is not a valid fs path", rel)
+	}
+	return cleaned, nil
+}
+
+// ValidateLLMInputAgainstManifest deterministically validates an LLMInput index against a Manifest.
+func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
+	if llm.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("invalid llm-input schema_version %q (expected %q)", llm.SchemaVersion, SchemaVersion)
+	}
+	if llm.Task != "organize_code_review_tour" {
+		return fmt.Errorf("invalid llm-input task %q (expected %q)", llm.Task, "organize_code_review_tour")
+	}
+	if llm.Mode != LLMModeSingle && llm.Mode != LLMModeBatched {
+		return fmt.Errorf("invalid llm-input mode %q", llm.Mode)
+	}
+	if llm.Stats.ChunksTotal != len(m.Chunks) {
+		return fmt.Errorf("stats.chunks_total (%d) does not match manifest chunks length (%d)", llm.Stats.ChunksTotal, len(m.Chunks))
+	}
+	if llm.Batching.MaxChunksPerBatch < 1 {
+		return fmt.Errorf("batching.max_chunks_per_batch must be >= 1, got %d", llm.Batching.MaxChunksPerBatch)
+	}
+	if llm.Batching.MaxCharsPerBatch < 1 {
+		return fmt.Errorf("batching.max_chars_per_batch must be >= 1, got %d", llm.Batching.MaxCharsPerBatch)
+	}
+	if llm.Batching.MaxExcerptLines < 1 {
+		return fmt.Errorf("batching.max_excerpt_lines must be >= 1, got %d", llm.Batching.MaxExcerptLines)
+	}
+	if llm.Batching.MaxExcerptChars < 1 {
+		return fmt.Errorf("batching.max_excerpt_chars must be >= 1, got %d", llm.Batching.MaxExcerptChars)
+	}
+	if llm.Batching.TotalBatches != len(llm.Batching.Batches) {
+		return fmt.Errorf("total_batches (%d) does not match batches length (%d)", llm.Batching.TotalBatches, len(llm.Batching.Batches))
+	}
+
 	valid := make(map[string]struct{}, len(m.Chunks))
 	for _, c := range m.Chunks {
+		if _, dup := valid[c.ID]; dup {
+			return fmt.Errorf("manifest contains duplicate chunk_id %q", c.ID)
+		}
 		valid[c.ID] = struct{}{}
 	}
 
-	idx := bundle.Index
-	if idx.Mode != LLMModeSingle && idx.Mode != LLMModeBatched {
-		return fmt.Errorf("invalid llm-input mode %q", idx.Mode)
-	}
-	if idx.Batching.TotalBatches != len(idx.Batching.Batches) {
-		return fmt.Errorf("total_batches (%d) does not match batches length (%d)", idx.Batching.TotalBatches, len(idx.Batching.Batches))
-	}
-
 	assigned := make(map[string]int, len(m.Chunks))
-	for i, b := range idx.Batching.Batches {
+	for i, b := range llm.Batching.Batches {
 		if b.BatchIndex != i+1 {
 			return fmt.Errorf("batch at position %d has unexpected batch_index %d", i, b.BatchIndex)
+		}
+		if b.ChunkCount < 1 {
+			return fmt.Errorf("batch %d chunk_count must be >= 1, got %d", b.BatchIndex, b.ChunkCount)
 		}
 		if b.ChunkCount != len(b.ChunkIDs) {
 			return fmt.Errorf("batch %d chunk_count (%d) does not match chunk_ids length (%d)", b.BatchIndex, b.ChunkCount, len(b.ChunkIDs))
@@ -255,28 +321,90 @@ func ValidateBatchAllocation(m Manifest, bundle LLMInputBundle) error {
 		return fmt.Errorf("manifest chunk_ids missing from batches: %v", missing)
 	}
 
-	if idx.Mode == LLMModeSingle {
-		if len(idx.ChunkIndex) > 0 {
+	if llm.Mode == LLMModeSingle {
+		if len(llm.ChunkIndex) > 0 {
 			return fmt.Errorf("single mode must not populate chunk_index")
 		}
-		if len(bundle.Batches) > 0 {
-			return fmt.Errorf("single mode must not emit separate batch files")
+		if len(m.Chunks) == 0 {
+			if llm.Batching.TotalBatches != 0 {
+				return fmt.Errorf("single mode with 0 chunks must have total_batches 0, got %d", llm.Batching.TotalBatches)
+			}
+			if len(llm.Chunks) != 0 {
+				return fmt.Errorf("single mode with 0 chunks must have 0 inline chunks, got %d", len(llm.Chunks))
+			}
+		} else if llm.Batching.TotalBatches != 1 {
+			return fmt.Errorf("single mode with %d chunks must have total_batches 1, got %d", len(m.Chunks), llm.Batching.TotalBatches)
+		}
+		for _, b := range llm.Batching.Batches {
+			if b.File != "" || b.SummaryFile != "" {
+				return fmt.Errorf("single mode batch %d must not set file or summary_file", b.BatchIndex)
+			}
+		}
+		if len(llm.Chunks) != len(m.Chunks) {
+			return fmt.Errorf("single mode inline chunks length (%d) does not match manifest chunks (%d)", len(llm.Chunks), len(m.Chunks))
+		}
+		seenInline := make(map[string]struct{}, len(llm.Chunks))
+		for i, ch := range llm.Chunks {
+			if _, ok := valid[ch.ChunkID]; !ok {
+				return fmt.Errorf("single mode inline chunks references unknown chunk_id %q", ch.ChunkID)
+			}
+			if _, dup := seenInline[ch.ChunkID]; dup {
+				return fmt.Errorf("single mode inline chunks contains duplicate chunk_id %q", ch.ChunkID)
+			}
+			seenInline[ch.ChunkID] = struct{}{}
+			if len(m.Chunks) > 0 && ch.ChunkID != llm.Batching.Batches[0].ChunkIDs[i] {
+				return fmt.Errorf("single mode inline chunk at position %d (%q) does not match batch chunk_ids (%q)", i, ch.ChunkID, llm.Batching.Batches[0].ChunkIDs[i])
+			}
+		}
+		var missingInline []string
+		for _, c := range m.Chunks {
+			if _, ok := seenInline[c.ID]; !ok {
+				missingInline = append(missingInline, c.ID)
+			}
+		}
+		if len(missingInline) > 0 {
+			sort.Strings(missingInline)
+			return fmt.Errorf("manifest chunk_ids missing from single mode inline chunks: %v", missingInline)
 		}
 		return nil
 	}
 
-	if len(idx.Chunks) > 0 {
+	// Batched mode validation.
+	if len(llm.Chunks) > 0 {
 		return fmt.Errorf("batched mode global index must not contain full chunks")
 	}
-	if len(idx.ChunkIndex) != len(m.Chunks) {
-		return fmt.Errorf("batched mode chunk_index length (%d) does not match manifest chunks (%d)", len(idx.ChunkIndex), len(m.Chunks))
-	}
-	if len(bundle.Batches) != idx.Batching.TotalBatches {
-		return fmt.Errorf("batch files count (%d) does not match total_batches (%d)", len(bundle.Batches), idx.Batching.TotalBatches)
+	if llm.Batching.TotalBatches < 1 {
+		return fmt.Errorf("batched mode must have at least 1 batch, got %d", llm.Batching.TotalBatches)
 	}
 
-	seenIndex := make(map[string]struct{}, len(idx.ChunkIndex))
-	for _, e := range idx.ChunkIndex {
+	seenPaths := make(map[string]struct{}, len(llm.Batching.Batches)*2)
+	for _, b := range llm.Batching.Batches {
+		filePath, err := ValidateArtifactRelPath(b.File)
+		if err != nil {
+			return fmt.Errorf("batch %d invalid file path: %w", b.BatchIndex, err)
+		}
+		summaryPath, err := ValidateArtifactRelPath(b.SummaryFile)
+		if err != nil {
+			return fmt.Errorf("batch %d invalid summary_file path: %w", b.BatchIndex, err)
+		}
+		if filePath == summaryPath {
+			return fmt.Errorf("batch %d file and summary_file must differ (%q)", b.BatchIndex, filePath)
+		}
+		if _, dup := seenPaths[filePath]; dup {
+			return fmt.Errorf("duplicate artifact path %q across batches", filePath)
+		}
+		seenPaths[filePath] = struct{}{}
+		if _, dup := seenPaths[summaryPath]; dup {
+			return fmt.Errorf("duplicate artifact path %q across batches", summaryPath)
+		}
+		seenPaths[summaryPath] = struct{}{}
+	}
+
+	if len(llm.ChunkIndex) != len(m.Chunks) {
+		return fmt.Errorf("batched mode chunk_index length (%d) does not match manifest chunks (%d)", len(llm.ChunkIndex), len(m.Chunks))
+	}
+	seenIndex := make(map[string]struct{}, len(llm.ChunkIndex))
+	for _, e := range llm.ChunkIndex {
 		if _, ok := valid[e.ChunkID]; !ok {
 			return fmt.Errorf("chunk_index references unknown chunk_id %q", e.ChunkID)
 		}
@@ -284,9 +412,40 @@ func ValidateBatchAllocation(m Manifest, bundle LLMInputBundle) error {
 			return fmt.Errorf("chunk_index contains duplicate chunk_id %q", e.ChunkID)
 		}
 		seenIndex[e.ChunkID] = struct{}{}
-		if assigned[e.ChunkID] != e.BatchIndex {
+		if e.BatchIndex < 1 || e.BatchIndex > llm.Batching.TotalBatches || assigned[e.ChunkID] != e.BatchIndex {
 			return fmt.Errorf("chunk_index batch_index for %q (%d) disagrees with batch allocation (%d)", e.ChunkID, e.BatchIndex, assigned[e.ChunkID])
 		}
+	}
+	var missingIndex []string
+	for _, c := range m.Chunks {
+		if _, ok := seenIndex[c.ID]; !ok {
+			missingIndex = append(missingIndex, c.ID)
+		}
+	}
+	if len(missingIndex) > 0 {
+		sort.Strings(missingIndex)
+		return fmt.Errorf("manifest chunk_ids missing from chunk_index: %v", missingIndex)
+	}
+	return nil
+}
+
+// ValidateBatchAllocation verifies that every manifest chunk is assigned to exactly one batch,
+// no duplicates or unknown IDs exist, and batched mode never embeds full excerpts in the global index.
+func ValidateBatchAllocation(m Manifest, bundle LLMInputBundle) error {
+	if err := ValidateLLMInputAgainstManifest(m, bundle.Index); err != nil {
+		return err
+	}
+
+	idx := bundle.Index
+	if idx.Mode == LLMModeSingle {
+		if len(bundle.Batches) > 0 {
+			return fmt.Errorf("single mode must not emit separate batch files")
+		}
+		return nil
+	}
+
+	if len(bundle.Batches) != idx.Batching.TotalBatches {
+		return fmt.Errorf("batch files count (%d) does not match total_batches (%d)", len(bundle.Batches), idx.Batching.TotalBatches)
 	}
 
 	for i, bf := range bundle.Batches {
@@ -294,7 +453,10 @@ func ValidateBatchAllocation(m Manifest, bundle LLMInputBundle) error {
 		if bf.BatchIndex != meta.BatchIndex || bf.TotalBatches != idx.Batching.TotalBatches {
 			return fmt.Errorf("batch file %d has mismatched batch numbering (%d/%d)", i+1, bf.BatchIndex, bf.TotalBatches)
 		}
-		if len(bf.Chunks) != len(meta.ChunkIDs) || len(bf.ChunkIDs) != len(meta.ChunkIDs) {
+		if bf.SummaryFile != meta.SummaryFile {
+			return fmt.Errorf("batch file %d summary_file (%q) disagrees with index metadata (%q)", bf.BatchIndex, bf.SummaryFile, meta.SummaryFile)
+		}
+		if bf.ChunkCount != len(meta.ChunkIDs) || len(bf.Chunks) != len(meta.ChunkIDs) || len(bf.ChunkIDs) != len(meta.ChunkIDs) {
 			return fmt.Errorf("batch file %d chunk count does not match index metadata", bf.BatchIndex)
 		}
 		for j, id := range meta.ChunkIDs {

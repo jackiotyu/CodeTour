@@ -245,3 +245,397 @@ func TestOversizedChunkAndUTF8LineTruncation(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateArtifactRelPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "simple relative", input: "batches/batch_001.json", want: "batches/batch_001.json"},
+		{name: "leading dot slash", input: "./sub/file.json", want: "sub/file.json"},
+		{name: "single filename", input: "file.json", want: "file.json"},
+		{name: "empty", input: "", wantErr: true},
+		{name: "dot", input: ".", wantErr: true},
+		{name: "parent traversal", input: "../a.json", wantErr: true},
+		{name: "parent dir only", input: "../", wantErr: true},
+		{name: "inner dotdot", input: "a/../b", wantErr: true},
+		{name: "trailing dotdot", input: "a/..", wantErr: true},
+		{name: "abs unix", input: "/abs/file.json", wantErr: true},
+		{name: "backslash traversal", input: `..\win`, wantErr: true},
+		{name: "backslash subdir", input: `a\b`, wantErr: true},
+		{name: "windows drive backslash", input: `C:\x`, wantErr: true},
+		{name: "windows drive slash", input: "C:/x", wantErr: true},
+		{name: "windows drive relative", input: "C:x", wantErr: true},
+		{name: "windows unc", input: `\\server\share\x`, wantErr: true},
+		{name: "nul byte", input: "batches/a\x00b.json", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ValidateArtifactRelPath(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ValidateArtifactRelPath(%q) expected error, got %q", tc.input, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ValidateArtifactRelPath(%q) unexpected error: %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Fatalf("ValidateArtifactRelPath(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateLLMInputAgainstManifest(t *testing.T) {
+	t.Run("valid zero-chunk single mode", func(t *testing.T) {
+		m := makeTestManifest()
+		bundle := BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: 10000})
+		if err := ValidateLLMInputAgainstManifest(m, bundle.Index); err != nil {
+			t.Fatalf("expected valid 0-chunk single mode, got %v", err)
+		}
+		if err := ValidateBatchAllocation(m, bundle); err != nil {
+			t.Fatalf("ValidateBatchAllocation failed: %v", err)
+		}
+	})
+
+	t.Run("valid single mode", func(t *testing.T) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "return 1"),
+			makeChunk("c_0002", "b.go", "return 2"),
+		)
+		bundle := BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: 10000})
+		if err := ValidateLLMInputAgainstManifest(m, bundle.Index); err != nil {
+			t.Fatalf("expected valid single mode, got %v", err)
+		}
+	})
+
+	t.Run("valid batched mode", func(t *testing.T) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "1"),
+			makeChunk("c_0002", "b.go", "2"),
+			makeChunk("c_0003", "c.go", "3"),
+		)
+		bundle := BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 100000})
+		if err := ValidateLLMInputAgainstManifest(m, bundle.Index); err != nil {
+			t.Fatalf("expected valid batched mode, got %v", err)
+		}
+	})
+
+	makeSingle := func() (Manifest, LLMInput) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "1"),
+			makeChunk("c_0002", "b.go", "2"),
+		)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: 10000}).Index
+	}
+
+	makeBatched := func() (Manifest, LLMInput) {
+		m := makeTestManifest(
+			makeChunk("c_0001", "a.go", "1"),
+			makeChunk("c_0002", "b.go", "2"),
+			makeChunk("c_0003", "c.go", "3"),
+		)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 100000}).Index
+	}
+
+	cases := []struct {
+		name    string
+		build   func() (Manifest, LLMInput)
+		wantErr string
+	}{
+		{
+			name: "stats.chunks_total mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Stats.ChunksTotal = 99
+				return m, idx
+			},
+			wantErr: "stats.chunks_total",
+		},
+		{
+			name: "duplicate chunk id within batch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].ChunkIDs = []string{"c_0001", "c_0001"}
+				idx.Batching.Batches[0].ChunkCount = 2
+				return m, idx
+			},
+			wantErr: "multiple batches",
+		},
+		{
+			name: "duplicate chunk id across batches",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].ChunkIDs = []string{"c_0001", "c_0003"}
+				idx.Batching.Batches[1].ChunkCount = 2
+				return m, idx
+			},
+			wantErr: "multiple batches",
+		},
+		{
+			name: "duplicate chunk id in chunk_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.ChunkIndex[2].ChunkID = "c_0001"
+				idx.ChunkIndex[2].BatchIndex = 1
+				return m, idx
+			},
+			wantErr: "duplicate chunk_id",
+		},
+		{
+			name: "duplicate chunk id in single mode inline chunks",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Chunks[1].ChunkID = "c_0001"
+				return m, idx
+			},
+			wantErr: "duplicate chunk_id",
+		},
+		{
+			name: "unknown chunk id in batch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].ChunkIDs = []string{"c_0001", "c_9999"}
+				return m, idx
+			},
+			wantErr: "unknown chunk_id",
+		},
+		{
+			name: "unknown chunk id in chunk_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.ChunkIndex[0].ChunkID = "c_9999"
+				return m, idx
+			},
+			wantErr: "unknown chunk_id",
+		},
+		{
+			name: "unknown chunk id in single mode inline chunks",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Chunks[0].ChunkID = "c_9999"
+				return m, idx
+			},
+			wantErr: "unknown chunk_id",
+		},
+		{
+			name: "missing chunk id in batch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].ChunkIDs = []string{}
+				idx.Batching.Batches[1].ChunkCount = 0
+				return m, idx
+			},
+			wantErr: "chunk_count must be >= 1",
+		},
+		{
+			name: "missing chunk id from batches non-empty",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].ChunkIDs = []string{"c_0001"}
+				idx.Batching.Batches[0].ChunkCount = 1
+				return m, idx
+			},
+			wantErr: "missing from batches",
+		},
+		{
+			name: "missing chunk id in chunk_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.ChunkIndex = idx.ChunkIndex[:2]
+				return m, idx
+			},
+			wantErr: "chunk_index length",
+		},
+		{
+			name: "missing chunk id in single mode inline chunks",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Chunks = idx.Chunks[:1]
+				return m, idx
+			},
+			wantErr: "inline chunks length",
+		},
+		{
+			name: "chunk_count mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].ChunkCount = 5
+				return m, idx
+			},
+			wantErr: "chunk_count (5)",
+		},
+		{
+			name: "non-contiguous batch_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].BatchIndex = 3
+				return m, idx
+			},
+			wantErr: "unexpected batch_index 3",
+		},
+		{
+			name: "duplicate batch_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].BatchIndex = 1
+				return m, idx
+			},
+			wantErr: "unexpected batch_index 1",
+		},
+		{
+			name: "total_batches mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.TotalBatches = 5
+				return m, idx
+			},
+			wantErr: "total_batches",
+		},
+		{
+			name: "chunk_index batch_index mismatch",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.ChunkIndex[0].BatchIndex = 2
+				return m, idx
+			},
+			wantErr: "disagrees with batch allocation",
+		},
+		{
+			name: "single mode with residual file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].File = "batches/batch_001.json"
+				return m, idx
+			},
+			wantErr: "must not set file or summary_file",
+		},
+		{
+			name: "single mode with residual summary_file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.Batching.Batches[0].SummaryFile = "batch-summaries/batch_001.summary.json"
+				return m, idx
+			},
+			wantErr: "must not set file or summary_file",
+		},
+		{
+			name: "single mode with chunk_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeSingle()
+				idx.ChunkIndex = []LLMChunkIndexEntry{{ChunkID: "c_0001", BatchIndex: 1}}
+				return m, idx
+			},
+			wantErr: "must not populate chunk_index",
+		},
+		{
+			name: "single mode with total_batches > 1",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Mode = LLMModeSingle
+				idx.ChunkIndex = nil
+				return m, idx
+			},
+			wantErr: "total_batches 1",
+		},
+		{
+			name: "batched mode missing chunk_index",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.ChunkIndex = nil
+				return m, idx
+			},
+			wantErr: "chunk_index length",
+		},
+		{
+			name: "batched mode embedding chunks",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Chunks = []LLMChunk{{ChunkID: "c_0001"}}
+				return m, idx
+			},
+			wantErr: "must not contain full chunks",
+		},
+		{
+			name: "batched mode missing file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[0].File = ""
+				return m, idx
+			},
+			wantErr: "invalid file path",
+		},
+		{
+			name: "batched mode missing summary_file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[0].SummaryFile = ""
+				return m, idx
+			},
+			wantErr: "invalid summary_file path",
+		},
+		{
+			name: "batched mode duplicate file across batches",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].File = idx.Batching.Batches[0].File
+				return m, idx
+			},
+			wantErr: "duplicate artifact path",
+		},
+		{
+			name: "batched mode duplicate summary_file across batches",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[1].SummaryFile = idx.Batching.Batches[0].SummaryFile
+				return m, idx
+			},
+			wantErr: "duplicate artifact path",
+		},
+		{
+			name: "batched mode file equals summary_file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[0].SummaryFile = idx.Batching.Batches[0].File
+				return m, idx
+			},
+			wantErr: "must differ",
+		},
+		{
+			name: "batched mode path traversal in file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[0].File = "../escape.json"
+				return m, idx
+			},
+			wantErr: "invalid file path",
+		},
+		{
+			name: "batched mode path traversal in summary_file",
+			build: func() (Manifest, LLMInput) {
+				m, idx := makeBatched()
+				idx.Batching.Batches[0].SummaryFile = "batch-summaries/../escape.json"
+				return m, idx
+			},
+			wantErr: "invalid summary_file path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, idx := tc.build()
+			err := ValidateLLMInputAgainstManifest(m, idx)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+			}
+		})
+	}
+}

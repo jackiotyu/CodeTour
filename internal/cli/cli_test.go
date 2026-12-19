@@ -417,3 +417,334 @@ func TestLargeDiffDetectsStaleSnapshotDuringAnalysis(t *testing.T) {
 		t.Fatalf("report.html must not exist when snapshot is stale")
 	}
 }
+
+func prepareSingleFixture(t *testing.T) (outDir string, m manifest.Manifest, llm manifest.LLMInput, tourPath string) {
+	t.Helper()
+	dir := initTestRepo(t, map[string]string{
+		"a.go": "package main\n\nfunc A() int { return 1 }\n",
+		"b.go": "package main\n\nfunc B() int { return 2 }\n",
+	})
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package main\n\nfunc A() int { return 10 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.go"), []byte("package main\n\nfunc B() int { return 20 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir = filepath.Join(t.TempDir(), "current")
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"prepare", "--repo", dir, "--out", outDir, "--scope", "worktree"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("prepare failed (%d): %s", code, stderr.String())
+	}
+	mb, err := os.ReadFile(filepath.Join(outDir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(mb, &m); err != nil {
+		t.Fatal(err)
+	}
+	lb, err := os.ReadFile(filepath.Join(outDir, "llm-input.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(lb, &llm); err != nil {
+		t.Fatal(err)
+	}
+	if llm.Mode != manifest.LLMModeSingle {
+		t.Fatalf("expected single mode, got %q", llm.Mode)
+	}
+	if len(llm.Chunks) < 2 {
+		t.Fatalf("expected >=2 chunks in single fixture, got %d", len(llm.Chunks))
+	}
+	tourPath = writeAllChunksTour(t, outDir, m)
+	return outDir, m, llm, tourPath
+}
+
+func prepareBatchedFixture(t *testing.T) (outDir string, m manifest.Manifest, llm manifest.LLMInput, tourPath string) {
+	t.Helper()
+	dir := initTestRepo(t, map[string]string{
+		"a.go": "package main\n\nfunc A() int { return 1 }\n",
+		"b.go": "package main\n\nfunc B() int { return 2 }\n",
+	})
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("package main\n\nfunc A() int { return 10 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "b.go"), []byte("package main\n\nfunc B() int { return 20 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir = filepath.Join(t.TempDir(), "current")
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"prepare", "--repo", dir, "--out", outDir, "--scope", "worktree", "--batch-size", "1"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("prepare failed (%d): %s", code, stderr.String())
+	}
+	mb, err := os.ReadFile(filepath.Join(outDir, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(mb, &m); err != nil {
+		t.Fatal(err)
+	}
+	lb, err := os.ReadFile(filepath.Join(outDir, "llm-input.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(lb, &llm); err != nil {
+		t.Fatal(err)
+	}
+	if llm.Mode != manifest.LLMModeBatched || len(llm.Batching.Batches) < 2 {
+		t.Fatalf("expected batched mode with >=2 batches, got mode=%s batches=%d", llm.Mode, len(llm.Batching.Batches))
+	}
+	writeValidBatchSummaries(t, outDir, llm)
+	tourPath = writeAllChunksTour(t, outDir, m)
+	return outDir, m, llm, tourPath
+}
+
+func assertValidateAndRenderReject(t *testing.T, outDir, tourPath string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	if code := Run([]string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--tour", tourPath}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected validate to fail, stdout=%s", stdout.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected render to fail, stdout=%s", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !os.IsNotExist(err) {
+		t.Fatalf("report.html must not exist after rejected render, stat err=%v", err)
+	}
+}
+
+func writeJSONBytes(t *testing.T, path string, data []byte, marshalErr error) {
+	t.Helper()
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSingleModeTamperedLLMInputRejected(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(llm *manifest.LLMInput)
+	}{
+		{
+			name: "residual_batch_file_and_summary_file",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Batching.Batches[0].File = "batches/batch_001.json"
+				llm.Batching.Batches[0].SummaryFile = "batch-summaries/batch_001.summary.json"
+			},
+		},
+		{
+			name: "missing_chunk_in_chunks",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks = llm.Chunks[:len(llm.Chunks)-1]
+			},
+		},
+		{
+			name: "duplicate_chunk_in_chunks",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[1] = llm.Chunks[0]
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir, _, llm, tourPath := prepareSingleFixture(t)
+			tc.mutate(&llm)
+			data, err := json.MarshalIndent(llm, "", "  ")
+			writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+			assertValidateAndRenderReject(t, outDir, tourPath)
+		})
+	}
+}
+
+func TestOversizedBatchSummaryRejected(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(s *tour.BatchSummary)
+	}{
+		{
+			name: "batch_notes_exceeds_1000_chars",
+			mutate: func(s *tour.BatchSummary) {
+				s.BatchNotes = strings.Repeat("x", 1001)
+			},
+		},
+		{
+			name: "potential_risks_exceeds_5",
+			mutate: func(s *tour.BatchSummary) {
+				risks := make([]tour.BatchChunkRisk, 6)
+				for i := range risks {
+					risks[i] = tour.BatchChunkRisk{
+						Severity:       "low",
+						Category:       "logic",
+						Summary:        "risk",
+						SuggestedCheck: "check",
+						Confidence:     "low",
+					}
+				}
+				s.Chunks[0].PotentialRisks = risks
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir, _, llm, tourPath := prepareBatchedFixture(t)
+			sPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].SummaryFile))
+			sb, err := os.ReadFile(sPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var s tour.BatchSummary
+			if err := json.Unmarshal(sb, &s); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&s)
+			data, err := json.MarshalIndent(s, "", "  ")
+			writeJSONBytes(t, sPath, data, err)
+
+			var stdout, stderr bytes.Buffer
+			if code := Run([]string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--batches-only"}, &stdout, &stderr); code == 0 {
+				t.Fatalf("expected validate --batches-only to fail, stdout=%s", stdout.String())
+			}
+			assertValidateAndRenderReject(t, outDir, tourPath)
+		})
+	}
+}
+
+func TestBatchedModeTamperedLLMInputAndBatchFileRejected(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, outDir string, llm *manifest.LLMInput)
+	}{
+		{
+			name: "missing_chunk_in_llm_input",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.Batching.Batches[0].ChunkIDs = []string{}
+			},
+		},
+		{
+			name: "duplicate_chunk_in_llm_input",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.Batching.Batches[1].ChunkIDs[0] = llm.Batching.Batches[0].ChunkIDs[0]
+			},
+		},
+		{
+			name: "modified_chunk_index_batch_index",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].BatchIndex = 2
+			},
+		},
+		{
+			name: "modified_chunk_count",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.Batching.Batches[0].ChunkCount++
+			},
+		},
+		{
+			name: "tampered_batch_001_removed_chunk",
+			mutate: func(t *testing.T, outDir string, llm *manifest.LLMInput) {
+				bPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].File))
+				bb, err := os.ReadFile(bPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var bf manifest.LLMBatchFile
+				if err := json.Unmarshal(bb, &bf); err != nil {
+					t.Fatal(err)
+				}
+				bf.Chunks = bf.Chunks[:0]
+				data, err := json.MarshalIndent(bf, "", "  ")
+				writeJSONBytes(t, bPath, data, err)
+			},
+		},
+		{
+			name: "tampered_batch_001_swapped_chunk",
+			mutate: func(t *testing.T, outDir string, llm *manifest.LLMInput) {
+				bPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].File))
+				bb, err := os.ReadFile(bPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var bf manifest.LLMBatchFile
+				if err := json.Unmarshal(bb, &bf); err != nil {
+					t.Fatal(err)
+				}
+				bf.Chunks[0].ChunkID = llm.Batching.Batches[1].ChunkIDs[0]
+				data, err := json.MarshalIndent(bf, "", "  ")
+				writeJSONBytes(t, bPath, data, err)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outDir, _, llm, tourPath := prepareBatchedFixture(t)
+			tc.mutate(t, outDir, &llm)
+			data, err := json.MarshalIndent(llm, "", "  ")
+			writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+			assertValidateAndRenderReject(t, outDir, tourPath)
+		})
+	}
+}
+
+func TestPathEscapeInBatchArtifactsRejected(t *testing.T) {
+	t.Run("relative_escape_in_file", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareBatchedFixture(t)
+		llm.Batching.Batches[0].File = "../escape.json"
+		data, err := json.MarshalIndent(llm, "", "  ")
+		writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+		assertValidateAndRenderReject(t, outDir, tourPath)
+	})
+
+	t.Run("relative_escape_in_summary_file", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareBatchedFixture(t)
+		llm.Batching.Batches[0].SummaryFile = "../escape.summary.json"
+		data, err := json.MarshalIndent(llm, "", "  ")
+		writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
+		assertValidateAndRenderReject(t, outDir, tourPath)
+	})
+
+	t.Run("symlink_batch_file_outside_outdir", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareBatchedFixture(t)
+		bPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].File))
+		outside := filepath.Join(t.TempDir(), "outside_batch.json")
+		data, err := os.ReadFile(bPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(bPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, bPath); err != nil {
+			t.Fatal(err)
+		}
+		assertValidateAndRenderReject(t, outDir, tourPath)
+	})
+
+	t.Run("symlink_summary_file_outside_outdir", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareBatchedFixture(t)
+		sPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].SummaryFile))
+		outside := filepath.Join(t.TempDir(), "outside_summary.json")
+		data, err := os.ReadFile(sPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outside, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(sPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, sPath); err != nil {
+			t.Fatal(err)
+		}
+		assertValidateAndRenderReject(t, outDir, tourPath)
+	})
+}

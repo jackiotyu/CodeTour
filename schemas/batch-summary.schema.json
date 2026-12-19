@@ -10,8 +10,8 @@
     "batch_index": { "type": "integer", "minimum": 1 },
     "total_batches": { "type": "integer", "minimum": 1 },
     "status": { "type": "string", "enum": ["completed", "failed"] },
-    "error": { "type": "string", "minLength": 1 },
-    "batch_notes": { "type": "string" },
+    "error": { "type": "string", "minLength": 1, "maxLength": 500 },
+    "batch_notes": { "type": "string", "maxLength": 1000 },
     "chunks": {
       "type": "array",
       "items": {
@@ -28,10 +28,11 @@
         "additionalProperties": false,
         "properties": {
           "chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
-          "change_intent": { "type": "string", "minLength": 1 },
-          "behavior_change": { "type": "string", "minLength": 1 },
+          "change_intent": { "type": "string", "minLength": 1, "maxLength": 300 },
+          "behavior_change": { "type": "string", "minLength": 1, "maxLength": 400 },
           "potential_risks": {
             "type": "array",
+            "maxItems": 5,
             "items": {
               "type": "object",
               "required": ["severity", "category", "summary", "suggested_check", "confidence"],
@@ -42,18 +43,20 @@
                   "type": "string",
                   "enum": ["correctness", "security", "compatibility", "performance", "maintainability", "testing", "other"]
                 },
-                "summary": { "type": "string", "minLength": 1 },
-                "suggested_check": { "type": "string", "minLength": 1 },
+                "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+                "suggested_check": { "type": "string", "minLength": 1, "maxLength": 300 },
                 "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
               }
             }
           },
           "review_focus": {
             "type": "array",
-            "items": { "type": "string", "minLength": 1 }
+            "maxItems": 5,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
           },
           "related_chunks_inferred": {
             "type": "array",
+            "maxItems": 8,
             "items": {
               "type": "object",
               "required": ["relation", "basis", "confidence"],
@@ -64,8 +67,8 @@
               ],
               "properties": {
                 "target_chunk_id": { "type": "string", "pattern": "^c_[0-9]{4,}$" },
-                "target_hint": { "type": "string", "minLength": 1 },
-                "relation": { "type": "string", "minLength": 1 },
+                "target_hint": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "relation": { "type": "string", "minLength": 1, "maxLength": 240 },
                 "basis": { "type": "string", "const": "inferred" },
                 "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
               }
@@ -73,7 +76,8 @@
           },
           "uncertainties": {
             "type": "array",
-            "items": { "type": "string", "minLength": 1 }
+            "maxItems": 5,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
           }
         }
       }

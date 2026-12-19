@@ -190,7 +190,9 @@
         "properties": {
           "batching": {
             "properties": {
+              "total_batches": { "minimum": 1 },
               "batches": {
+                "minItems": 1,
                 "items": {
                   "required": ["file", "summary_file"]
                 }
@@ -207,6 +209,24 @@
       },
       "then": {
         "not": { "required": ["chunk_index"] },
+        "properties": {
+          "batching": {
+            "properties": {
+              "total_batches": { "maximum": 1 },
+              "batches": {
+                "maxItems": 1,
+                "items": {
+                  "not": {
+                    "anyOf": [
+                      { "required": ["file"] },
+                      { "required": ["summary_file"] }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
         "if": {
           "properties": {
             "batching": {

@@ -34,11 +34,13 @@ Generate an interactive CodeTour HTML report for the current repository's code c
    ### Path B: Large Diff (`mode == "batched"`) — Two-Stage Analysis
    In `"batched"` mode, `llm-input.json` is a lightweight global index (`chunk_index`, `batching.batches`, `stats`, `constraints`) and contains **no** full `diff_excerpt` payloads.
 
+   > **Context Window Limitation**: A portable Agent Skill runs inside the host agent's session and cannot guarantee evicting earlier batch contents from context across all agents. Do not assume cross-agent context isolation or subagent APIs. Instead, follow single-pass batch reading and strict summary size budgets below to minimize context growth.
+
    #### Stage 1: Batch Local Analysis
-   - Process each entry in `batching.batches` one at a time:
-     - Read only that batch's `file` (e.g. `.codetour/current/batches/batch_001.json`).
-     - Analyze only the chunks in that batch.
-     - Write a lightweight summary to its `summary_file` (e.g. `.codetour/current/batch-summaries/batch_001.summary.json`) matching `schemas/batch-summary.schema.json`:
+   - Process each entry in `batching.batches` strictly **one batch at a time**:
+     - Read only that batch's `file` (e.g. `.codetour/current/batches/batch_001.json`) **once**. Do **not** load `manifest.json` or other batch files.
+     - Analyze only the chunks assigned to that batch.
+     - Write its corresponding `summary_file` (e.g. `.codetour/current/batch-summaries/batch_001.summary.json`) matching `schemas/batch-summary.schema.json`:
        ```json
        {
          "schema_version": "1.0",
@@ -74,20 +76,37 @@ Generate an interactive CodeTour HTML report for the current repository's code c
          ]
        }
        ```
+     - **Strict summary size limits** (character counts measured as Unicode code points, and array item counts):
+       - `error`: 1–500 characters (required when `status` is `"failed"`)
+       - `batch_notes`: max 1000 characters
+       - `change_intent`: 1–300 characters
+       - `behavior_change`: 1–400 characters
+       - `potential_risks`: max 5 items; each `summary` 1–300 characters, `suggested_check` 1–300 characters
+       - `review_focus`: max 5 items; each item 1–200 characters
+       - `related_chunks_inferred`: max 8 items; each `target_hint` 1–200 characters, `relation` 1–240 characters
+       - `uncertainties`: max 5 items; each item 1–200 characters
      - Every `related_chunks_inferred` entry **must** set `"basis": "inferred"` and provide at least one of `target_chunk_id` or `target_hint`. Never present model-inferred cross-batch associations as proven call/dependency edges.
-     - **Fail-fast rule**: if analyzing any batch fails, write that batch summary with `"status": "failed"`, a descriptive `"error"` field, and `"chunks": []`, then **stop and report the failure**. Never silently skip a failed batch or produce `tour.json` as if the review were complete.
-   - Validate Stage 1 before Stage 2:
+     - **Per-batch structural self-check**: immediately after writing each `summary_file` and before moving to the next batch, verify:
+       1. Valid JSON matching `schemas/batch-summary.schema.json`.
+       2. Exact `batch_index` and `total_batches` matching `batching`.
+       3. 100% coverage of that batch's `chunk_ids` with no duplicate or unknown `chunk_id`s.
+       4. Every `related_chunks_inferred` entry uses `"basis": "inferred"`.
+       5. All fields are within the exact character and item limits above.
+     - **Fail-fast rule**: if analyzing any batch fails, write that batch's `summary_file` with `"status": "failed"`, a descriptive `"error"` field (1–500 characters), and `"chunks": []`. **Immediately stop and report the failure.** Generating `tour.json` or `report.html` after a failed batch is prohibited.
+   - **Stage 1 gate**: only after **ALL** batches have completed, run:
      ```bash
      codetour validate \
        --manifest .codetour/current/manifest.json \
        --batches-only
      ```
+     Do **not** begin Stage 2 or write `tour.json` until this command passes.
 
    #### Stage 2: Global Orchestration
-   - Read:
+   - Default to reading **only**:
      - `.codetour/current/llm-input.json` (global `chunk_index`, `repository`, `stats`, `constraints`)
      - All `.codetour/current/batch-summaries/batch_NNN.summary.json`
-   - Do **not** re-read all raw `batch_NNN.json` files. Only re-read a specific batch file on demand if a summary is insufficient to resolve an ambiguity.
+   - Never load all raw `batches/batch_NNN.json` files or `manifest.json`.
+   - Only re-read a specific `batches/batch_NNN.json` **on demand** when a batch summary is insufficient to resolve a concrete ambiguity.
    - Organize chunks across files/modules by business intent and feature, link related inferred changes, produce a clear reading order, surface omissions/duplicates/risk clusters, and write `.codetour/current/tour.json`.
 
 5. **Write `.codetour/current/tour.json`** matching `schemas/tour-output.schema.json`:
@@ -133,7 +152,8 @@ Generate an interactive CodeTour HTML report for the current repository's code c
      --tour .codetour/current/tour.json \
      --snapshot .codetour/current/snapshot.json
    ```
-   - In `"batched"` mode, `codetour validate` also verifies every batch summary exists, has `status: "completed"`, covers its assigned chunks, and references only valid `chunk_id`s.
+   - Final `codetour validate` (with `--snapshot`) and `codetour render` independently re-verify on-disk `llm-input.json` against `manifest.json`, batch files & batch summaries (in `"batched"` mode), `tour.json`, and `snapshot.json` freshness.
+   - In `"batched"` mode, this also verifies every batch summary exists, has `status: "completed"`, covers its assigned chunks, respects character/item limits, and references only valid `chunk_id`s.
    - If the snapshot is reported as **stale** (source files changed during analysis), stop, inform the user, and re-run `codetour prepare` before rendering.
    - If validation fails for schema/coverage errors, fix the failing JSON and retry (up to 3 attempts). Never bypass validation.
 
@@ -141,6 +161,7 @@ Generate an interactive CodeTour HTML report for the current repository's code c
    ```bash
    codetour render --input .codetour/current --open
    ```
+   (`codetour render` independently runs the same verification before producing `.codetour/current/report.html`.)
 8. **Report to the user**: give the path to `.codetour/current/report.html`, the mode used (`single` or `batched` with batch count), a brief summary of the reading order, and the top review priorities/questions.
 
 ## Strict Safety & Anti-Hallucination Rules

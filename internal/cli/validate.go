@@ -2,7 +2,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -44,33 +43,20 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		llmPath = filepath.Join(filepath.Dir(*manifestPath), "llm-input.json")
 	}
 
-	batchCount := 0
-	batchedMode := false
-	llmBytes, err := os.ReadFile(llmPath)
+	llmArtifacts, llmErrs, err := loadAndValidateLLMArtifacts(m, llmPath, explicitLLM)
 	if err != nil {
-		if explicitLLM || !errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "error: read llm-input %s: %v\n", llmPath, err)
-			return 1
-		}
-	} else {
-		var llm manifest.LLMInput
-		if err := json.Unmarshal(llmBytes, &llm); err != nil {
-			fmt.Fprintf(stderr, "error: parse llm-input %s: %v\n", llmPath, err)
-			return 1
-		}
-		if llm.Mode == manifest.LLMModeBatched {
-			batchedMode = true
-			summaries, sErrs, sErr := tour.ValidateAllBatchSummaries(m, llm, filepath.Dir(llmPath))
-			if sErr != nil {
-				fmt.Fprintf(stderr, "Batch summary validation FAILED (%d issue(s)):\n", len(sErrs))
-				for _, e := range sErrs {
-					fmt.Fprintf(stderr, "  - %s\n", e)
-				}
-				return 1
+		if len(llmErrs) > 0 {
+			fmt.Fprintf(stderr, "Batch summary validation FAILED (%d issue(s)):\n", len(llmErrs))
+			for _, e := range llmErrs {
+				fmt.Fprintf(stderr, "  - %s\n", e)
 			}
-			batchCount = len(summaries)
+		} else {
+			fmt.Fprintf(stderr, "error: %v\n", err)
 		}
+		return 1
 	}
+	batchedMode := llmArtifacts.Mode == manifest.LLMModeBatched
+	batchCount := llmArtifacts.BatchCount
 
 	if *snapshotPath != "" {
 		snapBytes, err := os.ReadFile(*snapshotPath)
