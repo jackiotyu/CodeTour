@@ -1160,3 +1160,87 @@ func TestTamperedBatchMetadataAndDuplicateKeysAndWindowsPathsRejected(t *testing
 		}
 	})
 }
+
+func TestSchemaSubcommand(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{"schema", "--list"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("schema --list failed (code=%d): %s", code, stderr.String())
+		}
+		got := stdout.String()
+		for _, name := range []string{"batch-summary", "llm-batch", "llm-input", "manifest", "tour"} {
+			if !strings.Contains(got, name+"\n") {
+				t.Errorf("schema --list missing %q in:\n%s", name, got)
+			}
+		}
+	})
+
+	for _, name := range []string{"manifest", "llm-input", "llm-batch", "batch-summary", "tour"} {
+		t.Run("get_"+name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := Run([]string{"schema", name}, &stdout, &stderr); code != 0 {
+				t.Fatalf("schema %s failed (code=%d): %s", name, code, stderr.String())
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+				t.Fatalf("schema %s output is not valid JSON: %v", name, err)
+			}
+			if doc["$schema"] == nil {
+				t.Fatalf("schema %s missing $schema", name)
+			}
+		})
+	}
+
+	t.Run("unknown_name", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{"schema", "nonexistent"}, &stdout, &stderr); code != 2 {
+			t.Fatalf("expected exit 2 for unknown schema, got %d (stderr=%s)", code, stderr.String())
+		}
+	})
+}
+
+func TestValidateSingleBatchFlag(t *testing.T) {
+	outDir, _, llm, _ := prepareBatchedFixture(t)
+	if len(llm.Batching.Batches) < 2 {
+		t.Fatalf("expected at least 2 batches, got %d", len(llm.Batching.Batches))
+	}
+
+	// Remove batch 2 summary to prove --batch 1 validates independently before other batches finish.
+	b2Summary := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[1].SummaryFile))
+	if err := os.Remove(b2Summary); err != nil {
+		t.Fatalf("remove batch 2 summary: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	args := []string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--batch", "1"}
+	if code := Run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("validate --batch 1 failed (code=%d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Batch 1 validation OK") {
+		t.Fatalf("unexpected stdout: %s", stdout.String())
+	}
+
+	// Missing batch 2 summary must fail --batch 2.
+	stdout.Reset()
+	stderr.Reset()
+	args2 := []string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--batch", "2"}
+	if code := Run(args2, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected validate --batch 2 to fail when summary is missing")
+	}
+
+	// Out-of-range batch must fail.
+	stdout.Reset()
+	stderr.Reset()
+	argsOOR := []string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--batch", "99"}
+	if code := Run(argsOOR, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected validate --batch 99 to fail")
+	}
+
+	// Negative batch must fail with exit 2.
+	stdout.Reset()
+	stderr.Reset()
+	argsNeg := []string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--batch", "-1"}
+	if code := Run(argsNeg, &stdout, &stderr); code != 2 {
+		t.Fatalf("expected exit 2 for --batch -1, got %d", code)
+	}
+}

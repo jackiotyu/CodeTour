@@ -1,4 +1,4 @@
-.PHONY: web-install web-build web-test build test vet check clean
+.PHONY: web-install web-build web-test web-typecheck build test vet check install-hooks clean
 
 BINARY := codetour
 
@@ -11,6 +11,9 @@ web-build:
 web-test:
 	cd web && npm run test
 
+web-typecheck:
+	cd web && npm run typecheck
+
 build:
 	go build -o $(BINARY) ./cmd/codetour
 
@@ -20,7 +23,10 @@ test:
 vet:
 	go vet ./...
 
-check: web-test web-build vet test build
+check: web-test web-typecheck web-build vet test build
+
+install-hooks:
+	git config core.hooksPath .githooks
 
 clean:
 	rm -f $(BINARY)

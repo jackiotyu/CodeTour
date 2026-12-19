@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install web dependencies
+        run: make web-install
+
+      - name: Run full check suite
+        run: make check
+
+      - name: Verify embedded report template is up to date
+        run: git diff --exit-code internal/report/dist/index.html
+
+      - name: Enforce Conventional Commits on PR commits
+        if: github.event_name == 'pull_request'
+        run: |
+          tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
+          git log --format=%s "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}" | while IFS= read -r subj; do
+            printf '%s\n' "$subj" > "$tmp"
+            .githooks/commit-msg "$tmp"
+          done

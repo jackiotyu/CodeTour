@@ -20,9 +20,15 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	tourPath := fs.String("tour", filepath.Join(".codetour", "current", "tour.json"), "path to tour.json")
 	llmInputPath := fs.String("llm-input", "", "optional path to llm-input.json (defaults to sibling of manifest.json if present)")
 	batchesOnly := fs.Bool("batches-only", false, "validate Stage 1 batch summaries only (skip tour.json)")
+	batchNum := fs.Int("batch", 0, "validate a single 1-indexed Stage 1 batch input and summary (skip other batches and tour.json)")
 	snapshotPath := fs.String("snapshot", "", "optional path to snapshot.json to check freshness")
 
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *batchNum < 0 {
+		fmt.Fprintf(stderr, "error: invalid --batch %d (must be >= 1)\n", *batchNum)
 		return 2
 	}
 
@@ -41,6 +47,13 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	explicitLLM := llmPath != ""
 	if !explicitLLM {
 		llmPath = filepath.Join(filepath.Dir(*manifestPath), "llm-input.json")
+	}
+
+	if *batchNum > 0 {
+		if err := validateSingleBatch(m, llmPath, *batchNum, stdout, stderr); err != nil {
+			return 1
+		}
+		return 0
 	}
 
 	llmArtifacts, llmErrs, err := loadAndValidateLLMArtifacts(m, llmPath, explicitLLM)

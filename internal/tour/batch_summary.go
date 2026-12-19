@@ -195,6 +195,25 @@ func ValidateAllBatchSummaries(m manifest.Manifest, llm manifest.LLMInput, baseD
 	return summaries, nil, nil
 }
 
+// ValidateSingleBatchArtifacts validates one Stage 1 batch input file and summary
+// referenced by a batched LLMInput under baseDir using os.OpenRoot.
+func ValidateSingleBatchArtifacts(m manifest.Manifest, llm manifest.LLMInput, baseDir string, b manifest.LLMBatch) ([]string, error) {
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		msg := fmt.Sprintf("cannot open artifact root %q: %v", baseDir, err)
+		return []string{msg}, err
+	}
+	defer root.Close()
+
+	errs := validateBatchInputUnderRoot(m, llm, root, b)
+	_, sErrs := validateBatchSummaryUnderRoot(m, llm, root, b)
+	errs = append(errs, sErrs...)
+	if len(errs) > 0 {
+		return errs, fmt.Errorf("batch %d artifact validation failed with %d error(s)", b.BatchIndex, len(errs))
+	}
+	return nil, nil
+}
+
 // ValidateBatchedArtifacts validates every Stage 1 batch input file and batch summary
 // referenced by a batched LLMInput, reading each artifact file exactly once.
 // For single-mode inputs it returns (nil, nil, nil).

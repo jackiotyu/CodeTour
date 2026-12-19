@@ -22,6 +22,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return runValidate(args[1:], stdout, stderr)
 	case "render":
 		return runRender(args[1:], stdout, stderr)
+	case "schema":
+		return runSchema(args[1:], stdout, stderr)
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return 0
@@ -40,8 +42,9 @@ Usage:
 
 Commands:
   prepare   Extract git diff, parse ASTs, and generate snapshot/manifest/llm-input
-  validate  Validate tour.json against JSON Schema and manifest constraints
+  validate  Validate tour.json or batch summaries against JSON Schema and manifest constraints
   render    Generate self-contained interactive report.html (and optionally open it)
+  schema    Print an embedded JSON Schema contract (manifest|llm-input|llm-batch|batch-summary|tour)
 
 Run "codetour <command> --help" for command flags.`)
 }

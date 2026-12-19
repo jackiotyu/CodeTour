@@ -1,0 +1,35 @@
+#!/usr/bin/env sh
+set -eu
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  echo "commit-msg: missing commit message file" >&2
+  exit 1
+fi
+
+subject="$(awk 'NF && $0 !~ /^#/ { print; exit }' "$msg_file")"
+if [ -z "$subject" ]; then
+  echo "commit-msg: empty commit message" >&2
+  exit 1
+fi
+
+# Allow Git-generated merge and revert messages.
+case "$subject" in
+  "Merge "*|'Revert "'*)
+    exit 0
+    ;;
+esac
+
+# Require Conventional Commits: <type>(<scope>)!?: <lowercase imperative summary>
+if ! printf '%s\n' "$subject" | grep -Eq '^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: [a-z0-9].*$'; then
+  echo "commit-msg: invalid Conventional Commit subject: $subject" >&2
+  echo "expected: <type>(<scope>): <lowercase summary> (allowed types: feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert)" >&2
+  exit 1
+fi
+
+case "$subject" in
+  *.)
+    echo "commit-msg: subject must not end with a trailing period: $subject" >&2
+    exit 1
+    ;;
+esac

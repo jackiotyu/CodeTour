@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -52,4 +53,52 @@ func loadAndValidateLLMArtifacts(m manifest.Manifest, llmPath string, explicit b
 		Mode:       llm.Mode,
 		BatchCount: batchCount,
 	}, nil, nil
+}
+
+func validateSingleBatch(m manifest.Manifest, llmPath string, batchIndex int, stdout, stderr io.Writer) error {
+	llmBytes, err := os.ReadFile(llmPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: read llm-input %s: %v\n", llmPath, err)
+		return err
+	}
+	var llm manifest.LLMInput
+	if err := schema.DecodeStrictJSON(llmBytes, &llm); err != nil {
+		fmt.Fprintf(stderr, "error: parse llm-input %s: %v\n", llmPath, err)
+		return err
+	}
+	if err := schema.ValidateLLMInput(llmBytes); err != nil {
+		fmt.Fprintf(stderr, "error: llm-input schema validation failed: %v\n", err)
+		return err
+	}
+	if err := manifest.ValidateLLMInputAgainstManifest(m, llm); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return err
+	}
+	if llm.Mode != manifest.LLMModeBatched {
+		err := fmt.Errorf("--batch requires batched mode (got %q)", llm.Mode)
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return err
+	}
+	var target *manifest.LLMBatch
+	for i := range llm.Batching.Batches {
+		if llm.Batching.Batches[i].BatchIndex == batchIndex {
+			target = &llm.Batching.Batches[i]
+			break
+		}
+	}
+	if target == nil {
+		err := fmt.Errorf("batch %d not found (total_batches=%d)", batchIndex, llm.Batching.TotalBatches)
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return err
+	}
+	errs, err := tour.ValidateSingleBatchArtifacts(m, llm, filepath.Dir(llmPath), *target)
+	if err != nil {
+		fmt.Fprintf(stderr, "Batch %d validation FAILED (%d issue(s)):\n", batchIndex, len(errs))
+		for _, e := range errs {
+			fmt.Fprintf(stderr, "  - %s\n", e)
+		}
+		return err
+	}
+	fmt.Fprintf(stdout, "Batch %d validation OK (%d chunk(s), total_batches=%d).\n", batchIndex, len(target.ChunkIDs), llm.Batching.TotalBatches)
+	return nil
 }
