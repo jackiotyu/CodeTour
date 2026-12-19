@@ -227,6 +227,16 @@ func TestValidateBatchSummaryRejectsInvalidCases(t *testing.T) {
 			json:    `{"schema_version":"1.0","batch_index":1,"total_batches":2,"status":"completed","chunks":[{"chunk_id":"c_0001","change_intent":"i","behavior_change":"b","potential_risks":[],"review_focus":[],"related_chunks_inferred":[{"target_chunk_id":"c_0002","relation":"rel","basis":"proven","confidence":"high"}],"uncertainties":[]}]}`,
 			wantSub: "inferred",
 		},
+		{
+			name:    "malformed json",
+			json:    `{"schema_version":"1.0",`,
+			wantSub: "JSON syntax/field error",
+		},
+		{
+			name:    "trailing content after json",
+			json:    `{"schema_version":"1.0","batch_index":1,"total_batches":2,"status":"completed","chunks":[{"chunk_id":"c_0001","change_intent":"i","behavior_change":"b","potential_risks":[],"review_focus":[],"related_chunks_inferred":[],"uncertainties":[]}]} {"extra":1}`,
+			wantSub: "trailing content",
+		},
 	}
 
 	for _, tc := range cases {
@@ -243,45 +253,63 @@ func TestValidateBatchSummaryRejectsInvalidCases(t *testing.T) {
 	}
 }
 
+// Local test constants mirroring schemas/batch-summary.schema.json limits.
+const (
+	testMaxBatchSummaryErrorChars   = 500
+	testMaxBatchNotesChars          = 1000
+	testMaxChunkChangeIntentChars   = 300
+	testMaxChunkBehaviorChangeChars = 400
+	testMaxChunkPotentialRisks      = 5
+	testMaxRiskSummaryChars         = 300
+	testMaxRiskSuggestedCheckChars  = 300
+	testMaxChunkReviewFocusItems    = 5
+	testMaxReviewFocusItemChars     = 200
+	testMaxChunkRelatedLinks        = 8
+	testMaxRelatedTargetHintChars   = 200
+	testMaxRelatedRelationChars     = 240
+	testMaxChunkUncertainties       = 5
+	testMaxUncertaintyItemChars     = 200
+)
+
 func makeBoundarySummary() BatchSummary {
-	risks := make([]BatchChunkRisk, MaxChunkPotentialRisks)
+	risks := make([]BatchChunkRisk, testMaxChunkPotentialRisks)
 	for i := range risks {
 		risks[i] = BatchChunkRisk{
 			Severity:       "medium",
 			Category:       "correctness",
-			Summary:        strings.Repeat("风", MaxRiskSummaryChars),
-			SuggestedCheck: strings.Repeat("查", MaxRiskSuggestedCheckChars),
+			Summary:        strings.Repeat("风", testMaxRiskSummaryChars),
+			SuggestedCheck: strings.Repeat("查", testMaxRiskSuggestedCheckChars),
 			Confidence:     "medium",
 		}
 	}
-	focus := make([]string, MaxChunkReviewFocusItems)
+	focus := make([]string, testMaxChunkReviewFocusItems)
 	for i := range focus {
-		focus[i] = strings.Repeat("点", MaxReviewFocusItemChars)
+		focus[i] = strings.Repeat("点", testMaxReviewFocusItemChars)
 	}
-	links := make([]InferredLink, MaxChunkRelatedLinks)
+	links := make([]InferredLink, testMaxChunkRelatedLinks)
 	for i := range links {
 		links[i] = InferredLink{
-			TargetHint: strings.Repeat("目", MaxRelatedTargetHintChars),
-			Relation:   strings.Repeat("关", MaxRelatedRelationChars),
+			TargetHint: strings.Repeat("目", testMaxRelatedTargetHintChars),
+			Relation:   strings.Repeat("关", testMaxRelatedRelationChars),
 			Basis:      InferredBasis,
 			Confidence: "low",
 		}
 	}
-	uncertainties := make([]string, MaxChunkUncertainties)
+	uncertainties := make([]string, testMaxChunkUncertainties)
 	for i := range uncertainties {
-		uncertainties[i] = strings.Repeat("疑", MaxUncertaintyItemChars)
+		uncertainties[i] = strings.Repeat("疑", testMaxUncertaintyItemChars)
 	}
 	return BatchSummary{
 		SchemaVersion: "1.0",
 		BatchIndex:    1,
 		TotalBatches:  2,
 		Status:        BatchStatusCompleted,
-		BatchNotes:    strings.Repeat("注", MaxBatchNotesChars),
+		BatchNotes:    strings.Repeat("注", testMaxBatchNotesChars),
 		Chunks: []BatchChunkSummary{
 			{
 				ChunkID:               "c_0001",
-				ChangeIntent:          strings.Repeat("意", MaxChunkChangeIntentChars),
-				BehaviorChange:        strings.Repeat("变", MaxChunkBehaviorChangeChars),
+				ChangeIntent:          strings.Repeat("意", testMaxChunkChangeIntentChars),
+				BehaviorChange:        strings.Repeat("变", testMaxChunkBehaviorChangeChars),
 				PotentialRisks:        risks,
 				ReviewFocus:           focus,
 				RelatedChunksInferred: links,
@@ -291,7 +319,7 @@ func makeBoundarySummary() BatchSummary {
 	}
 }
 
-func TestBatchSummarySizeLimitsParity(t *testing.T) {
+func TestBatchSummarySchemaSizeLimits(t *testing.T) {
 	m, llm := sampleBatchedInput()
 	b1 := llm.Batching.Batches[0]
 
@@ -308,13 +336,13 @@ func TestBatchSummarySizeLimitsParity(t *testing.T) {
 		t.Fatalf("boundary summary failed ValidateBatchSummary: err=%v errs=%v", err, errs)
 	}
 
-	// Failed summary with exact MaxBatchSummaryErrorChars passes schema and limit check.
+	// Failed summary with exact max error length passes schema and only reports failed analysis.
 	failedBoundary := BatchSummary{
 		SchemaVersion: "1.0",
 		BatchIndex:    1,
 		TotalBatches:  2,
 		Status:        BatchStatusFailed,
-		Error:         strings.Repeat("错", MaxBatchSummaryErrorChars),
+		Error:         strings.Repeat("错", testMaxBatchSummaryErrorChars),
 		Chunks:        []BatchChunkSummary{},
 	}
 	failedData, err := json.Marshal(failedBoundary)
@@ -324,8 +352,10 @@ func TestBatchSummarySizeLimitsParity(t *testing.T) {
 	if err := schema.ValidateBatchSummary(failedData); err != nil {
 		t.Fatalf("failed boundary summary failed schema validation: %v", err)
 	}
-	if limErrs := validateBatchSummaryLimits(1, failedBoundary); len(limErrs) != 0 {
-		t.Fatalf("failed boundary summary failed validateBatchSummaryLimits: %v", limErrs)
+	if _, errs, err := ValidateBatchSummary(m, b1, 2, failedData); err == nil {
+		t.Fatalf("expected failed analysis error for failed boundary summary")
+	} else if strings.Contains(strings.Join(errs, " | "), "schema validation failed") {
+		t.Fatalf("failed boundary summary unexpectedly failed schema validation: %v", errs)
 	}
 
 	cases := []struct {
@@ -337,31 +367,31 @@ func TestBatchSummarySizeLimitsParity(t *testing.T) {
 			name: "error exceeds limit",
 			mutate: func(s *BatchSummary) {
 				s.Status = BatchStatusFailed
-				s.Error = strings.Repeat("错", MaxBatchSummaryErrorChars+1)
+				s.Error = strings.Repeat("错", testMaxBatchSummaryErrorChars+1)
 				s.Chunks = []BatchChunkSummary{}
 			},
-			wantSub: "error exceeds",
+			wantSub: "error",
 		},
 		{
 			name: "batch_notes exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.BatchNotes = strings.Repeat("注", MaxBatchNotesChars+1)
+				s.BatchNotes = strings.Repeat("注", testMaxBatchNotesChars+1)
 			},
-			wantSub: "batch_notes exceeds",
+			wantSub: "batch_notes",
 		},
 		{
 			name: "change_intent exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].ChangeIntent = strings.Repeat("意", MaxChunkChangeIntentChars+1)
+				s.Chunks[0].ChangeIntent = strings.Repeat("意", testMaxChunkChangeIntentChars+1)
 			},
-			wantSub: "change_intent exceeds",
+			wantSub: "change_intent",
 		},
 		{
 			name: "behavior_change exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].BehaviorChange = strings.Repeat("变", MaxChunkBehaviorChangeChars+1)
+				s.Chunks[0].BehaviorChange = strings.Repeat("变", testMaxChunkBehaviorChangeChars+1)
 			},
-			wantSub: "behavior_change exceeds",
+			wantSub: "behavior_change",
 		},
 		{
 			name: "potential_risks count exceeds limit",
@@ -369,35 +399,35 @@ func TestBatchSummarySizeLimitsParity(t *testing.T) {
 				extra := s.Chunks[0].PotentialRisks[0]
 				s.Chunks[0].PotentialRisks = append(s.Chunks[0].PotentialRisks, extra)
 			},
-			wantSub: "potential_risks exceeds",
+			wantSub: "potential_risks",
 		},
 		{
 			name: "risk summary exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].PotentialRisks[0].Summary = strings.Repeat("风", MaxRiskSummaryChars+1)
+				s.Chunks[0].PotentialRisks[0].Summary = strings.Repeat("风", testMaxRiskSummaryChars+1)
 			},
-			wantSub: "potential_risks[0].summary exceeds",
+			wantSub: "summary",
 		},
 		{
 			name: "risk suggested_check exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].PotentialRisks[0].SuggestedCheck = strings.Repeat("查", MaxRiskSuggestedCheckChars+1)
+				s.Chunks[0].PotentialRisks[0].SuggestedCheck = strings.Repeat("查", testMaxRiskSuggestedCheckChars+1)
 			},
-			wantSub: "potential_risks[0].suggested_check exceeds",
+			wantSub: "suggested_check",
 		},
 		{
 			name: "review_focus count exceeds limit",
 			mutate: func(s *BatchSummary) {
 				s.Chunks[0].ReviewFocus = append(s.Chunks[0].ReviewFocus, "x")
 			},
-			wantSub: "review_focus exceeds",
+			wantSub: "review_focus",
 		},
 		{
 			name: "review_focus item exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].ReviewFocus[0] = strings.Repeat("点", MaxReviewFocusItemChars+1)
+				s.Chunks[0].ReviewFocus[0] = strings.Repeat("点", testMaxReviewFocusItemChars+1)
 			},
-			wantSub: "review_focus[0] exceeds",
+			wantSub: "review_focus",
 		},
 		{
 			name: "related_chunks_inferred count exceeds limit",
@@ -405,35 +435,35 @@ func TestBatchSummarySizeLimitsParity(t *testing.T) {
 				extra := s.Chunks[0].RelatedChunksInferred[0]
 				s.Chunks[0].RelatedChunksInferred = append(s.Chunks[0].RelatedChunksInferred, extra)
 			},
-			wantSub: "related_chunks_inferred exceeds",
+			wantSub: "related_chunks_inferred",
 		},
 		{
 			name: "related target_hint exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].RelatedChunksInferred[0].TargetHint = strings.Repeat("目", MaxRelatedTargetHintChars+1)
+				s.Chunks[0].RelatedChunksInferred[0].TargetHint = strings.Repeat("目", testMaxRelatedTargetHintChars+1)
 			},
-			wantSub: "related_chunks_inferred[0].target_hint exceeds",
+			wantSub: "target_hint",
 		},
 		{
 			name: "related relation exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].RelatedChunksInferred[0].Relation = strings.Repeat("关", MaxRelatedRelationChars+1)
+				s.Chunks[0].RelatedChunksInferred[0].Relation = strings.Repeat("关", testMaxRelatedRelationChars+1)
 			},
-			wantSub: "related_chunks_inferred[0].relation exceeds",
+			wantSub: "relation",
 		},
 		{
 			name: "uncertainties count exceeds limit",
 			mutate: func(s *BatchSummary) {
 				s.Chunks[0].Uncertainties = append(s.Chunks[0].Uncertainties, "x")
 			},
-			wantSub: "uncertainties exceeds",
+			wantSub: "uncertainties",
 		},
 		{
 			name: "uncertainties item exceeds limit",
 			mutate: func(s *BatchSummary) {
-				s.Chunks[0].Uncertainties[0] = strings.Repeat("疑", MaxUncertaintyItemChars+1)
+				s.Chunks[0].Uncertainties[0] = strings.Repeat("疑", testMaxUncertaintyItemChars+1)
 			},
-			wantSub: "uncertainties[0] exceeds",
+			wantSub: "uncertainties",
 		},
 	}
 
@@ -445,19 +475,19 @@ func TestBatchSummarySizeLimitsParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := schema.ValidateBatchSummary(raw); err == nil {
+			schemaErr := schema.ValidateBatchSummary(raw)
+			if schemaErr == nil {
 				t.Errorf("schema.ValidateBatchSummary unexpectedly passed for %q", tc.name)
-			}
-			limErrs := validateBatchSummaryLimits(1, s)
-			if len(limErrs) == 0 || !strings.Contains(strings.Join(limErrs, " | "), tc.wantSub) {
-				t.Errorf("validateBatchSummaryLimits expected error containing %q, got %v", tc.wantSub, limErrs)
+			} else if !strings.Contains(schemaErr.Error(), tc.wantSub) {
+				t.Errorf("schema.ValidateBatchSummary expected error containing %q, got %v", tc.wantSub, schemaErr)
 			}
 			_, errs, err := ValidateBatchSummary(m, b1, 2, raw)
 			if err == nil {
 				t.Errorf("ValidateBatchSummary unexpectedly passed for %q", tc.name)
 			}
-			if !strings.Contains(strings.Join(errs, " | "), tc.wantSub) {
-				t.Errorf("ValidateBatchSummary expected error containing %q, got %v", tc.wantSub, errs)
+			joined := strings.Join(errs, " | ")
+			if !strings.Contains(joined, "schema validation failed") || !strings.Contains(joined, tc.wantSub) {
+				t.Errorf("ValidateBatchSummary expected schema error containing %q, got %v", tc.wantSub, errs)
 			}
 		})
 	}
@@ -635,6 +665,308 @@ func TestValidateBatchInputFiles(t *testing.T) {
 		writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bundle.Batches[1])
 		if _, err := ValidateBatchInputFiles(m, bundle.Index, dir); err == nil {
 			t.Fatal("expected error for symlink escaping baseDir, got nil")
+		}
+	})
+
+	t.Run("malformed json fails", func(t *testing.T) {
+		dir := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		p0 := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File))
+		if err := os.MkdirAll(filepath.Dir(p0), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p0, []byte(`{"schema_version":"1.0",`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bundle.Batches[1])
+		errs, err := ValidateBatchInputFiles(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for malformed batch input JSON, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), "JSON syntax/field error") {
+			t.Errorf("expected JSON syntax/field error, got %v", errs)
+		}
+	})
+
+	t.Run("trailing content fails", func(t *testing.T) {
+		dir := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		p0 := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File))
+		writeBatchFileJSON(t, p0, bundle.Batches[0])
+		raw, err := os.ReadFile(p0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p0, append(raw, []byte(` {"trailing":true}`)...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bundle.Batches[1])
+		errs, err := ValidateBatchInputFiles(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for trailing JSON content, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), "trailing content") {
+			t.Errorf("expected trailing content error, got %v", errs)
+		}
+	})
+
+	t.Run("non-regular file directory fails", func(t *testing.T) {
+		dir := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		p0 := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File))
+		if err := os.MkdirAll(p0, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].File)), bundle.Batches[1])
+		errs, err := ValidateBatchInputFiles(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for directory at b.File, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), "not a regular file") {
+			t.Errorf("expected not a regular file error, got %v", errs)
+		}
+	})
+
+	t.Run("tampered chunk content preserving chunk_id fails", func(t *testing.T) {
+		richManifest := manifest.Manifest{
+			SchemaVersion: "1.0",
+			Repository:    manifest.RepositoryInfo{Scope: "worktree", Languages: []string{"go"}},
+			Stats:         manifest.Stats{FilesTotal: 2, ChunksTotal: 2},
+			Chunks: []manifest.Chunk{
+				{
+					ID:            "c_0001",
+					Path:          "types.go",
+					Language:      "go",
+					Kind:          "type",
+					Symbol:        "RequestPayload",
+					ChangeType:    "modified",
+					MappingStatus: manifest.MappingExact,
+					DiffHunks: []manifest.DiffHunk{
+						{
+							Lines: []manifest.DiffLine{
+								{Type: "context", Code: "type RequestPayload struct {"},
+								{Type: "added", Code: "    TenantID string"},
+							},
+						},
+					},
+				},
+				{
+					ID:            "c_0002",
+					Path:          "handler.go",
+					Language:      "go",
+					Kind:          "function",
+					Symbol:        "Handle",
+					ChangeType:    "modified",
+					MappingStatus: manifest.MappingExact,
+				},
+			},
+		}
+		richBundle := manifest.BuildLLMInput(richManifest, manifest.LLMInputOptions{BatchSize: 1, MaxBatchChars: 10000})
+
+		tamperCases := []struct {
+			name      string
+			fieldName string
+			mutate    func(ch *manifest.LLMChunk)
+		}{
+			{"path", "path", func(ch *manifest.LLMChunk) { ch.Path = "other.go" }},
+			{"symbol", "symbol", func(ch *manifest.LLMChunk) { ch.Symbol = "TamperedSymbol" }},
+			{"language", "language", func(ch *manifest.LLMChunk) { ch.Language = "python" }},
+			{"kind", "kind", func(ch *manifest.LLMChunk) { ch.Kind = "function" }},
+			{"change_type", "change_type", func(ch *manifest.LLMChunk) { ch.ChangeType = "added" }},
+			{"mapping_status", "mapping_status", func(ch *manifest.LLMChunk) { ch.MappingStatus = manifest.MappingFallback }},
+			{"diff_excerpt code", "diff_excerpt[1]", func(ch *manifest.LLMChunk) { ch.DiffExcerpt[1].Code = "    Admin bool" }},
+			{"diff_excerpt type", "diff_excerpt[1]", func(ch *manifest.LLMChunk) { ch.DiffExcerpt[1].Type = "removed" }},
+			{"diff_excerpt length", "diff_excerpt length", func(ch *manifest.LLMChunk) { ch.DiffExcerpt = ch.DiffExcerpt[:1] }},
+			{"is_binary", "is_binary", func(ch *manifest.LLMChunk) { ch.IsBinary = true }},
+			{"truncated", "truncated", func(ch *manifest.LLMChunk) { ch.Truncated = true }},
+			{"total_diff_lines", "total_diff_lines", func(ch *manifest.LLMChunk) { ch.TotalDiffLines = 99 }},
+			{"excerpt_chars", "excerpt_chars", func(ch *manifest.LLMChunk) { ch.ExcerptChars = 999 }},
+		}
+
+		for _, tc := range tamperCases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				bf0 := richBundle.Batches[0]
+				chunksCopy := append([]manifest.LLMChunk(nil), bf0.Chunks...)
+				chunksCopy[0].DiffExcerpt = append([]manifest.LLMDiffLine(nil), chunksCopy[0].DiffExcerpt...)
+				bf0.Chunks = chunksCopy
+				tc.mutate(&bf0.Chunks[0])
+				if bf0.Chunks[0].ChunkID != "c_0001" {
+					t.Fatalf("test setup must preserve chunk_id")
+				}
+				writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(richBundle.Index.Batching.Batches[0].File)), bf0)
+				writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(richBundle.Index.Batching.Batches[1].File)), richBundle.Batches[1])
+
+				errs, err := ValidateBatchInputFiles(richManifest, richBundle.Index, dir)
+				if err == nil {
+					t.Fatalf("expected error for tampered %s, got nil", tc.name)
+				}
+				joined := strings.Join(errs, " | ")
+				for _, want := range []string{"batch 1", `"c_0001"`, tc.fieldName} {
+					if !strings.Contains(joined, want) {
+						t.Errorf("expected error containing %q for tampered %s, got %q", want, tc.name, joined)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestValidateAllBatchSummariesRejectsNonRegularFiles(t *testing.T) {
+	t.Run("directory at b.File", func(t *testing.T) {
+		baseDir := t.TempDir()
+		m, llm := sampleBatchedInput()
+		writeBatchSummaryJSON(t, filepath.Join(baseDir, filepath.FromSlash(llm.Batching.Batches[0].SummaryFile)), validSummary1())
+		writeBatchSummaryJSON(t, filepath.Join(baseDir, filepath.FromSlash(llm.Batching.Batches[1].SummaryFile)), validSummary2())
+		if err := os.MkdirAll(filepath.Join(baseDir, filepath.FromSlash(llm.Batching.Batches[0].File)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateAllBatchSummaries(m, llm, baseDir)
+		if err == nil {
+			t.Fatal("expected error for directory at b.File, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), "not a regular file") {
+			t.Errorf("expected not a regular file error, got %v", errs)
+		}
+	})
+
+	t.Run("directory at b.SummaryFile", func(t *testing.T) {
+		baseDir := t.TempDir()
+		m, llm := sampleBatchedInput()
+		if err := os.MkdirAll(filepath.Join(baseDir, filepath.FromSlash(llm.Batching.Batches[0].SummaryFile)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeBatchSummaryJSON(t, filepath.Join(baseDir, filepath.FromSlash(llm.Batching.Batches[1].SummaryFile)), validSummary2())
+
+		_, errs, err := ValidateAllBatchSummaries(m, llm, baseDir)
+		if err == nil {
+			t.Fatal("expected error for directory at b.SummaryFile, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), "not a regular file") {
+			t.Errorf("expected not a regular file error, got %v", errs)
+		}
+	})
+}
+
+func TestValidateBatchedArtifacts(t *testing.T) {
+	writeAllValid := func(t *testing.T, dir string, bundle manifest.LLMInputBundle) {
+		t.Helper()
+		for i, bf := range bundle.Batches {
+			writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[i].File)), bf)
+		}
+		writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].SummaryFile)), validSummary1())
+		writeBatchSummaryJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[1].SummaryFile)), validSummary2())
+	}
+
+	t.Run("valid end-to-end", func(t *testing.T) {
+		dir := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		writeAllValid(t, dir, bundle)
+
+		summaries, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir)
+		if err != nil {
+			t.Fatalf("expected valid batched artifacts, got err=%v errs=%v", err, errs)
+		}
+		if len(summaries) != 2 {
+			t.Fatalf("expected 2 summaries, got %d", len(summaries))
+		}
+	})
+
+	t.Run("tampered batch file chunk content", func(t *testing.T) {
+		dir := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		writeAllValid(t, dir, bundle)
+		bf0 := bundle.Batches[0]
+		bf0.Chunks = append([]manifest.LLMChunk(nil), bf0.Chunks...)
+		bf0.Chunks[0].Path = "tampered.go"
+		writeBatchFileJSON(t, filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File)), bf0)
+
+		_, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for tampered batch file, got nil")
+		}
+		joined := strings.Join(errs, " | ")
+		if !strings.Contains(joined, "batch 1") || !strings.Contains(joined, `"c_0001"`) || !strings.Contains(joined, "path") {
+			t.Errorf("expected batch 1 chunk path mismatch error, got %v", errs)
+		}
+	})
+
+	t.Run("escaping symlink at b.File produces single error", func(t *testing.T) {
+		dir := t.TempDir()
+		outside := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		writeAllValid(t, dir, bundle)
+
+		outBatch := filepath.Join(outside, "batch_001.json")
+		writeBatchFileJSON(t, outBatch, bundle.Batches[0])
+		b0Path := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File))
+		if err := os.Remove(b0Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outBatch, b0Path); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for escaping symlink at b.File, got nil")
+		}
+		count := 0
+		for _, e := range errs {
+			if strings.Contains(e, bundle.Index.Batching.Batches[0].File) {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Errorf("expected exactly 1 error for %q (no duplicate open/error), got %d: %v", bundle.Index.Batching.Batches[0].File, count, errs)
+		}
+	})
+
+	t.Run("escaping symlink at b.SummaryFile", func(t *testing.T) {
+		dir := t.TempDir()
+		outside := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		writeAllValid(t, dir, bundle)
+
+		outSum := filepath.Join(outside, "batch_001.summary.json")
+		writeBatchSummaryJSON(t, outSum, validSummary1())
+		s0Path := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].SummaryFile))
+		if err := os.Remove(s0Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outSum, s0Path); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for escaping symlink at b.SummaryFile, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), bundle.Index.Batching.Batches[0].SummaryFile) {
+			t.Errorf("expected error mentioning %q, got %v", bundle.Index.Batching.Batches[0].SummaryFile, errs)
+		}
+	})
+
+	t.Run("non-regular file directory", func(t *testing.T) {
+		dir := t.TempDir()
+		m, bundle := sampleBatchedBundle()
+		writeAllValid(t, dir, bundle)
+
+		b0Path := filepath.Join(dir, filepath.FromSlash(bundle.Index.Batching.Batches[0].File))
+		if err := os.Remove(b0Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(b0Path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		_, errs, err := ValidateBatchedArtifacts(m, bundle.Index, dir)
+		if err == nil {
+			t.Fatal("expected error for directory at b.File, got nil")
+		}
+		if !strings.Contains(strings.Join(errs, " | "), "not a regular file") {
+			t.Errorf("expected not a regular file error, got %v", errs)
 		}
 	})
 }

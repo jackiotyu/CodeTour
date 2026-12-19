@@ -62,7 +62,7 @@ func runRender(args []string, stdout, stderr io.Writer) int {
 	llmPath := filepath.Join(*inputDir, "llm-input.json")
 	if _, llmErrs, err := loadAndValidateLLMArtifacts(m, llmPath, false); err != nil {
 		if len(llmErrs) > 0 {
-			fmt.Fprintf(stderr, "error: batch summaries failed validation (%d issue(s)):\n", len(llmErrs))
+			fmt.Fprintf(stderr, "error: LLM artifacts failed validation (%d issue(s)):\n", len(llmErrs))
 			for _, e := range llmErrs {
 				fmt.Fprintf(stderr, "  - %s\n", e)
 			}

@@ -68,27 +68,7 @@ func BuildLLMInput(m Manifest, opts LLMInputOptions) LLMInputBundle {
 
 	chunks := make([]LLMChunk, 0, len(m.Chunks))
 	for _, c := range m.Chunks {
-		excerpt, totalLines, excerptChars, truncated := buildExcerpt(
-			c.DiffHunks,
-			opts.MaxExcerptLines,
-			opts.MaxExcerptChars,
-			opts.MaxLineChars,
-		)
-		chunks = append(chunks, LLMChunk{
-			ChunkID:        c.ID,
-			Path:           c.Path,
-			OldPath:        c.OldPath,
-			Language:       c.Language,
-			Kind:           c.Kind,
-			Symbol:         c.Symbol,
-			ChangeType:     c.ChangeType,
-			MappingStatus:  c.MappingStatus,
-			IsBinary:       c.IsBinary,
-			Truncated:      c.Truncated || truncated,
-			TotalDiffLines: totalLines,
-			ExcerptChars:   excerptChars,
-			DiffExcerpt:    excerpt,
-		})
+		chunks = append(chunks, buildLLMChunk(c, opts.MaxExcerptLines, opts.MaxExcerptChars, opts.MaxLineChars))
 	}
 
 	type batchGroup struct {
@@ -132,6 +112,7 @@ func BuildLLMInput(m Manifest, opts LLMInputOptions) LLMInputBundle {
 			MaxCharsPerBatch:  opts.MaxBatchChars,
 			MaxExcerptLines:   opts.MaxExcerptLines,
 			MaxExcerptChars:   opts.MaxExcerptChars,
+			MaxLineChars:      optionalMaxLineChars(opts.MaxLineChars),
 			Batches:           batchMeta,
 		},
 	}
@@ -250,6 +231,187 @@ func ValidateArtifactRelPath(rel string) (string, error) {
 	return cleaned, nil
 }
 
+func optionalMaxLineChars(maxLineChars int) int {
+	if maxLineChars == DefaultMaxLineChars {
+		return 0
+	}
+	return maxLineChars
+}
+
+func effectiveMaxLineChars(b LLMBatching) int {
+	if b.MaxLineChars > 0 {
+		return b.MaxLineChars
+	}
+	return DefaultMaxLineChars
+}
+
+func buildLLMChunk(c Chunk, maxExcerptLines, maxExcerptChars, maxLineChars int) LLMChunk {
+	excerpt, totalLines, excerptChars, truncated := buildExcerpt(
+		c.DiffHunks,
+		maxExcerptLines,
+		maxExcerptChars,
+		maxLineChars,
+	)
+	return LLMChunk{
+		ChunkID:        c.ID,
+		Path:           c.Path,
+		OldPath:        c.OldPath,
+		Language:       c.Language,
+		Kind:           c.Kind,
+		Symbol:         c.Symbol,
+		ChangeType:     c.ChangeType,
+		MappingStatus:  c.MappingStatus,
+		IsBinary:       c.IsBinary,
+		Truncated:      c.Truncated || truncated,
+		TotalDiffLines: totalLines,
+		ExcerptChars:   excerptChars,
+		DiffExcerpt:    excerpt,
+	}
+}
+
+func chunkIndexEntryAsLLMChunk(e LLMChunkIndexEntry) LLMChunk {
+	return LLMChunk{
+		ChunkID:        e.ChunkID,
+		Path:           e.Path,
+		OldPath:        e.OldPath,
+		Language:       e.Language,
+		Kind:           e.Kind,
+		Symbol:         e.Symbol,
+		ChangeType:     e.ChangeType,
+		MappingStatus:  e.MappingStatus,
+		IsBinary:       e.IsBinary,
+		Truncated:      e.Truncated,
+		TotalDiffLines: e.TotalDiffLines,
+		ExcerptChars:   e.ExcerptChars,
+	}
+}
+
+func compareLLMChunkFields(expected, actual LLMChunk, checkExcerpt bool) []string {
+	var diffs []string
+	if actual.ChunkID != expected.ChunkID {
+		diffs = append(diffs, fmt.Sprintf("chunk_id: got %q, expected %q", actual.ChunkID, expected.ChunkID))
+	}
+	if actual.Path != expected.Path {
+		diffs = append(diffs, fmt.Sprintf("path: got %q, expected %q", actual.Path, expected.Path))
+	}
+	if actual.OldPath != expected.OldPath {
+		diffs = append(diffs, fmt.Sprintf("old_path: got %q, expected %q", actual.OldPath, expected.OldPath))
+	}
+	if actual.Language != expected.Language {
+		diffs = append(diffs, fmt.Sprintf("language: got %q, expected %q", actual.Language, expected.Language))
+	}
+	if actual.Kind != expected.Kind {
+		diffs = append(diffs, fmt.Sprintf("kind: got %q, expected %q", actual.Kind, expected.Kind))
+	}
+	if actual.Symbol != expected.Symbol {
+		diffs = append(diffs, fmt.Sprintf("symbol: got %q, expected %q", actual.Symbol, expected.Symbol))
+	}
+	if actual.ChangeType != expected.ChangeType {
+		diffs = append(diffs, fmt.Sprintf("change_type: got %q, expected %q", actual.ChangeType, expected.ChangeType))
+	}
+	if actual.MappingStatus != expected.MappingStatus {
+		diffs = append(diffs, fmt.Sprintf("mapping_status: got %q, expected %q", actual.MappingStatus, expected.MappingStatus))
+	}
+	if actual.IsBinary != expected.IsBinary {
+		diffs = append(diffs, fmt.Sprintf("is_binary: got %t, expected %t", actual.IsBinary, expected.IsBinary))
+	}
+	if actual.Truncated != expected.Truncated {
+		diffs = append(diffs, fmt.Sprintf("truncated: got %t, expected %t", actual.Truncated, expected.Truncated))
+	}
+	if actual.TotalDiffLines != expected.TotalDiffLines {
+		diffs = append(diffs, fmt.Sprintf("total_diff_lines: got %d, expected %d", actual.TotalDiffLines, expected.TotalDiffLines))
+	}
+	if actual.ExcerptChars != expected.ExcerptChars {
+		diffs = append(diffs, fmt.Sprintf("excerpt_chars: got %d, expected %d", actual.ExcerptChars, expected.ExcerptChars))
+	}
+	if checkExcerpt {
+		if len(actual.DiffExcerpt) != len(expected.DiffExcerpt) {
+			diffs = append(diffs, fmt.Sprintf("diff_excerpt length: got %d, expected %d", len(actual.DiffExcerpt), len(expected.DiffExcerpt)))
+		} else {
+			for i := range expected.DiffExcerpt {
+				if actual.DiffExcerpt[i] != expected.DiffExcerpt[i] {
+					diffs = append(diffs, fmt.Sprintf("diff_excerpt[%d]: got {type:%q code:%q}, expected {type:%q code:%q}",
+						i, actual.DiffExcerpt[i].Type, actual.DiffExcerpt[i].Code,
+						expected.DiffExcerpt[i].Type, expected.DiffExcerpt[i].Code))
+					break
+				}
+			}
+		}
+	}
+	return diffs
+}
+
+// ValidateLLMChunkAgainstManifest verifies that an LLMChunk exactly matches the deterministic
+// projection of the authoritative manifest Chunk under the given batching excerpt limits.
+func ValidateLLMChunkAgainstManifest(expected Chunk, actual LLMChunk, batching LLMBatching) []string {
+	canonical := buildLLMChunk(expected, batching.MaxExcerptLines, batching.MaxExcerptChars, effectiveMaxLineChars(batching))
+	return compareLLMChunkFields(canonical, actual, true)
+}
+
+func validateBatchFileWithChunkMap(chunkByID map[string]Chunk, llm LLMInput, expectedBatch LLMBatch, bf LLMBatchFile) []string {
+	var errs []string
+	fileLabel := ""
+	if expectedBatch.File != "" {
+		fileLabel = fmt.Sprintf(" input file %q", expectedBatch.File)
+	}
+	if bf.SchemaVersion != SchemaVersion {
+		errs = append(errs, fmt.Sprintf("batch %d%s has schema_version %q, expected %q", expectedBatch.BatchIndex, fileLabel, bf.SchemaVersion, SchemaVersion))
+	}
+	if bf.Task != "analyze_review_batch" {
+		errs = append(errs, fmt.Sprintf("batch %d%s has task %q, expected %q", expectedBatch.BatchIndex, fileLabel, bf.Task, "analyze_review_batch"))
+	}
+	if bf.BatchIndex != expectedBatch.BatchIndex {
+		errs = append(errs, fmt.Sprintf("batch %d%s has batch_index %d, expected %d", expectedBatch.BatchIndex, fileLabel, bf.BatchIndex, expectedBatch.BatchIndex))
+	}
+	if bf.TotalBatches != llm.Batching.TotalBatches {
+		errs = append(errs, fmt.Sprintf("batch %d%s has total_batches %d, expected %d", expectedBatch.BatchIndex, fileLabel, bf.TotalBatches, llm.Batching.TotalBatches))
+	}
+	if bf.SummaryFile != expectedBatch.SummaryFile {
+		errs = append(errs, fmt.Sprintf("batch %d%s has summary_file %q, expected %q", expectedBatch.BatchIndex, fileLabel, bf.SummaryFile, expectedBatch.SummaryFile))
+	}
+	if bf.ChunkCount != expectedBatch.ChunkCount {
+		errs = append(errs, fmt.Sprintf("batch %d%s has chunk_count %d, expected %d", expectedBatch.BatchIndex, fileLabel, bf.ChunkCount, expectedBatch.ChunkCount))
+	}
+	if len(bf.ChunkIDs) != len(expectedBatch.ChunkIDs) {
+		errs = append(errs, fmt.Sprintf("batch %d%s has %d chunk_ids, expected %d", expectedBatch.BatchIndex, fileLabel, len(bf.ChunkIDs), len(expectedBatch.ChunkIDs)))
+	} else {
+		for j := range expectedBatch.ChunkIDs {
+			if bf.ChunkIDs[j] != expectedBatch.ChunkIDs[j] {
+				errs = append(errs, fmt.Sprintf("batch %d%s chunk_ids[%d] is %q, expected %q", expectedBatch.BatchIndex, fileLabel, j, bf.ChunkIDs[j], expectedBatch.ChunkIDs[j]))
+			}
+		}
+	}
+	if len(bf.Chunks) != len(expectedBatch.ChunkIDs) {
+		errs = append(errs, fmt.Sprintf("batch %d%s has %d chunks, expected %d", expectedBatch.BatchIndex, fileLabel, len(bf.Chunks), len(expectedBatch.ChunkIDs)))
+	} else {
+		for j, id := range expectedBatch.ChunkIDs {
+			if bf.Chunks[j].ChunkID != id {
+				errs = append(errs, fmt.Sprintf("batch %d%s chunks[%d].chunk_id is %q, expected %q", expectedBatch.BatchIndex, fileLabel, j, bf.Chunks[j].ChunkID, id))
+				continue
+			}
+			mc, ok := chunkByID[id]
+			if !ok {
+				errs = append(errs, fmt.Sprintf("batch %d%s references unknown manifest chunk_id %q", expectedBatch.BatchIndex, fileLabel, id))
+				continue
+			}
+			if diffs := ValidateLLMChunkAgainstManifest(mc, bf.Chunks[j], llm.Batching); len(diffs) > 0 {
+				errs = append(errs, fmt.Sprintf("batch %d%s chunk %q content mismatch with manifest: %s", expectedBatch.BatchIndex, fileLabel, id, strings.Join(diffs, "; ")))
+			}
+		}
+	}
+	return errs
+}
+
+// ValidateBatchFileAgainstManifest verifies an LLMBatchFile's metadata, chunk order,
+// and full chunk contents against the authoritative Manifest and LLMInput index.
+func ValidateBatchFileAgainstManifest(m Manifest, llm LLMInput, expectedBatch LLMBatch, bf LLMBatchFile) []string {
+	chunkByID := make(map[string]Chunk, len(m.Chunks))
+	for _, c := range m.Chunks {
+		chunkByID[c.ID] = c
+	}
+	return validateBatchFileWithChunkMap(chunkByID, llm, expectedBatch, bf)
+}
+
 // ValidateLLMInputAgainstManifest deterministically validates an LLMInput index against a Manifest.
 func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 	if llm.SchemaVersion != SchemaVersion {
@@ -276,16 +438,19 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 	if llm.Batching.MaxExcerptChars < 1 {
 		return fmt.Errorf("batching.max_excerpt_chars must be >= 1, got %d", llm.Batching.MaxExcerptChars)
 	}
+	if llm.Batching.MaxLineChars < 0 {
+		return fmt.Errorf("batching.max_line_chars must be >= 0, got %d", llm.Batching.MaxLineChars)
+	}
 	if llm.Batching.TotalBatches != len(llm.Batching.Batches) {
 		return fmt.Errorf("total_batches (%d) does not match batches length (%d)", llm.Batching.TotalBatches, len(llm.Batching.Batches))
 	}
 
-	valid := make(map[string]struct{}, len(m.Chunks))
+	chunkByID := make(map[string]Chunk, len(m.Chunks))
 	for _, c := range m.Chunks {
-		if _, dup := valid[c.ID]; dup {
+		if _, dup := chunkByID[c.ID]; dup {
 			return fmt.Errorf("manifest contains duplicate chunk_id %q", c.ID)
 		}
-		valid[c.ID] = struct{}{}
+		chunkByID[c.ID] = c
 	}
 
 	assigned := make(map[string]int, len(m.Chunks))
@@ -300,7 +465,7 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 			return fmt.Errorf("batch %d chunk_count (%d) does not match chunk_ids length (%d)", b.BatchIndex, b.ChunkCount, len(b.ChunkIDs))
 		}
 		for _, id := range b.ChunkIDs {
-			if _, ok := valid[id]; !ok {
+			if _, ok := chunkByID[id]; !ok {
 				return fmt.Errorf("batch %d references unknown chunk_id %q", b.BatchIndex, id)
 			}
 			if prev, dup := assigned[id]; dup {
@@ -345,7 +510,8 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		}
 		seenInline := make(map[string]struct{}, len(llm.Chunks))
 		for i, ch := range llm.Chunks {
-			if _, ok := valid[ch.ChunkID]; !ok {
+			mc, ok := chunkByID[ch.ChunkID]
+			if !ok {
 				return fmt.Errorf("single mode inline chunks references unknown chunk_id %q", ch.ChunkID)
 			}
 			if _, dup := seenInline[ch.ChunkID]; dup {
@@ -354,6 +520,9 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 			seenInline[ch.ChunkID] = struct{}{}
 			if len(m.Chunks) > 0 && ch.ChunkID != llm.Batching.Batches[0].ChunkIDs[i] {
 				return fmt.Errorf("single mode inline chunk at position %d (%q) does not match batch chunk_ids (%q)", i, ch.ChunkID, llm.Batching.Batches[0].ChunkIDs[i])
+			}
+			if diffs := ValidateLLMChunkAgainstManifest(mc, ch, llm.Batching); len(diffs) > 0 {
+				return fmt.Errorf("batch 1 chunk %q content mismatch with manifest: %s", ch.ChunkID, strings.Join(diffs, "; "))
 			}
 		}
 		var missingInline []string
@@ -404,8 +573,10 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		return fmt.Errorf("batched mode chunk_index length (%d) does not match manifest chunks (%d)", len(llm.ChunkIndex), len(m.Chunks))
 	}
 	seenIndex := make(map[string]struct{}, len(llm.ChunkIndex))
+	maxLineChars := effectiveMaxLineChars(llm.Batching)
 	for _, e := range llm.ChunkIndex {
-		if _, ok := valid[e.ChunkID]; !ok {
+		mc, ok := chunkByID[e.ChunkID]
+		if !ok {
 			return fmt.Errorf("chunk_index references unknown chunk_id %q", e.ChunkID)
 		}
 		if _, dup := seenIndex[e.ChunkID]; dup {
@@ -414,6 +585,10 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		seenIndex[e.ChunkID] = struct{}{}
 		if e.BatchIndex < 1 || e.BatchIndex > llm.Batching.TotalBatches || assigned[e.ChunkID] != e.BatchIndex {
 			return fmt.Errorf("chunk_index batch_index for %q (%d) disagrees with batch allocation (%d)", e.ChunkID, e.BatchIndex, assigned[e.ChunkID])
+		}
+		canonical := buildLLMChunk(mc, llm.Batching.MaxExcerptLines, llm.Batching.MaxExcerptChars, maxLineChars)
+		if diffs := compareLLMChunkFields(canonical, chunkIndexEntryAsLLMChunk(e), false); len(diffs) > 0 {
+			return fmt.Errorf("batch %d chunk_index %q content mismatch with manifest: %s", e.BatchIndex, e.ChunkID, strings.Join(diffs, "; "))
 		}
 	}
 	var missingIndex []string
@@ -448,21 +623,14 @@ func ValidateBatchAllocation(m Manifest, bundle LLMInputBundle) error {
 		return fmt.Errorf("batch files count (%d) does not match total_batches (%d)", len(bundle.Batches), idx.Batching.TotalBatches)
 	}
 
+	chunkByID := make(map[string]Chunk, len(m.Chunks))
+	for _, c := range m.Chunks {
+		chunkByID[c.ID] = c
+	}
+
 	for i, bf := range bundle.Batches {
-		meta := idx.Batching.Batches[i]
-		if bf.BatchIndex != meta.BatchIndex || bf.TotalBatches != idx.Batching.TotalBatches {
-			return fmt.Errorf("batch file %d has mismatched batch numbering (%d/%d)", i+1, bf.BatchIndex, bf.TotalBatches)
-		}
-		if bf.SummaryFile != meta.SummaryFile {
-			return fmt.Errorf("batch file %d summary_file (%q) disagrees with index metadata (%q)", bf.BatchIndex, bf.SummaryFile, meta.SummaryFile)
-		}
-		if bf.ChunkCount != len(meta.ChunkIDs) || len(bf.Chunks) != len(meta.ChunkIDs) || len(bf.ChunkIDs) != len(meta.ChunkIDs) {
-			return fmt.Errorf("batch file %d chunk count does not match index metadata", bf.BatchIndex)
-		}
-		for j, id := range meta.ChunkIDs {
-			if bf.ChunkIDs[j] != id || bf.Chunks[j].ChunkID != id {
-				return fmt.Errorf("batch file %d chunk at position %d disagrees with index (%q)", bf.BatchIndex, j, id)
-			}
+		if errs := validateBatchFileWithChunkMap(chunkByID, idx, idx.Batching.Batches[i], bf); len(errs) > 0 {
+			return fmt.Errorf("%s", errs[0])
 		}
 	}
 	return nil

@@ -196,9 +196,9 @@ func TestOversizedChunkAndUTF8LineTruncation(t *testing.T) {
 	lines := make([]DiffLine, 0, 120)
 	for i := 1; i <= 120; i++ {
 		lines = append(lines, DiffLine{
-			Type: "added",
+			Type:    "added",
 			NewLine: i,
-			Code: fmt.Sprintf("line_%03d_%s", i, strings.Repeat("x", 30)),
+			Code:    fmt.Sprintf("line_%03d_%s", i, strings.Repeat("x", 30)),
 		})
 	}
 	longASCII := makeChunk("c_0001", "minified.js", strings.Repeat("z", 1200))
@@ -638,5 +638,224 @@ func TestValidateLLMInputAgainstManifest(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
 			}
 		})
+	}
+}
+
+func TestSingleModeChunkContentTamperingAndOrderMismatch(t *testing.T) {
+	makeSingle := func() (Manifest, LLMInput) {
+		c1 := makeChunk("c_0001", "a.go", "return 1")
+		c1.OldPath = "old_a.go"
+		c2 := makeChunk("c_0002", "b.go", "return 2")
+		m := makeTestManifest(c1, c2)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 10, MaxBatchChars: 10000}).Index
+	}
+
+	cases := []struct {
+		name      string
+		tamper    func(*LLMChunk)
+		wantField string
+	}{
+		{name: "path", tamper: func(c *LLMChunk) { c.Path = "evil.go" }, wantField: "path"},
+		{name: "old_path", tamper: func(c *LLMChunk) { c.OldPath = "evil_old.go" }, wantField: "old_path"},
+		{name: "symbol", tamper: func(c *LLMChunk) { c.Symbol = "TamperedFn" }, wantField: "symbol"},
+		{name: "language", tamper: func(c *LLMChunk) { c.Language = "python" }, wantField: "language"},
+		{name: "kind", tamper: func(c *LLMChunk) { c.Kind = "file" }, wantField: "kind"},
+		{name: "change_type", tamper: func(c *LLMChunk) { c.ChangeType = "deleted" }, wantField: "change_type"},
+		{name: "mapping_status", tamper: func(c *LLMChunk) { c.MappingStatus = MappingFallback }, wantField: "mapping_status"},
+		{name: "is_binary", tamper: func(c *LLMChunk) { c.IsBinary = true }, wantField: "is_binary"},
+		{name: "truncated", tamper: func(c *LLMChunk) { c.Truncated = true }, wantField: "truncated"},
+		{name: "total_diff_lines", tamper: func(c *LLMChunk) { c.TotalDiffLines = 99 }, wantField: "total_diff_lines"},
+		{name: "excerpt_chars", tamper: func(c *LLMChunk) { c.ExcerptChars = 999 }, wantField: "excerpt_chars"},
+		{name: "diff_excerpt code modified", tamper: func(c *LLMChunk) { c.DiffExcerpt[0].Code = "return 999" }, wantField: "diff_excerpt"},
+		{name: "diff_excerpt line type modified", tamper: func(c *LLMChunk) { c.DiffExcerpt[0].Type = "deleted" }, wantField: "diff_excerpt"},
+		{name: "diff_excerpt line removed", tamper: func(c *LLMChunk) { c.DiffExcerpt = nil }, wantField: "diff_excerpt"},
+		{name: "diff_excerpt extra line added", tamper: func(c *LLMChunk) {
+			c.DiffExcerpt = append(c.DiffExcerpt, LLMDiffLine{Type: "added", Code: "extra"})
+		}, wantField: "diff_excerpt"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, idx := makeSingle()
+			targetID := idx.Chunks[0].ChunkID
+			tc.tamper(&idx.Chunks[0])
+			err := ValidateLLMInputAgainstManifest(m, idx)
+			if err == nil {
+				t.Fatalf("expected error for tampered %s, got nil", tc.name)
+			}
+			msg := err.Error()
+			for _, want := range []string{"batch 1", targetID, tc.wantField} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("error %q missing expected substring %q", msg, want)
+				}
+			}
+		})
+	}
+
+	t.Run("inline chunk order mismatch", func(t *testing.T) {
+		m, idx := makeSingle()
+		idx.Chunks[0], idx.Chunks[1] = idx.Chunks[1], idx.Chunks[0]
+		err := ValidateLLMInputAgainstManifest(m, idx)
+		if err == nil {
+			t.Fatal("expected error for swapped inline chunk order, got nil")
+		}
+		if !strings.Contains(err.Error(), "does not match batch chunk_ids") {
+			t.Fatalf("unexpected error for swapped inline chunk order: %v", err)
+		}
+	})
+}
+
+func TestBatchedChunkIndexContentTampering(t *testing.T) {
+	makeBatched := func() (Manifest, LLMInput) {
+		c1 := makeChunk("c_0001", "a.go", "1")
+		c1.OldPath = "old_a.go"
+		c2 := makeChunk("c_0002", "b.go", "2")
+		c3 := makeChunk("c_0003", "c.go", "3")
+		m := makeTestManifest(c1, c2, c3)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 100000}).Index
+	}
+
+	cases := []struct {
+		name      string
+		tamper    func(*LLMChunkIndexEntry)
+		wantField string
+	}{
+		{name: "path", tamper: func(e *LLMChunkIndexEntry) { e.Path = "evil.go" }, wantField: "path"},
+		{name: "old_path", tamper: func(e *LLMChunkIndexEntry) { e.OldPath = "evil_old.go" }, wantField: "old_path"},
+		{name: "symbol", tamper: func(e *LLMChunkIndexEntry) { e.Symbol = "TamperedFn" }, wantField: "symbol"},
+		{name: "language", tamper: func(e *LLMChunkIndexEntry) { e.Language = "rust" }, wantField: "language"},
+		{name: "kind", tamper: func(e *LLMChunkIndexEntry) { e.Kind = "file" }, wantField: "kind"},
+		{name: "change_type", tamper: func(e *LLMChunkIndexEntry) { e.ChangeType = "added" }, wantField: "change_type"},
+		{name: "mapping_status", tamper: func(e *LLMChunkIndexEntry) { e.MappingStatus = MappingFallback }, wantField: "mapping_status"},
+		{name: "is_binary", tamper: func(e *LLMChunkIndexEntry) { e.IsBinary = true }, wantField: "is_binary"},
+		{name: "truncated", tamper: func(e *LLMChunkIndexEntry) { e.Truncated = true }, wantField: "truncated"},
+		{name: "total_diff_lines", tamper: func(e *LLMChunkIndexEntry) { e.TotalDiffLines = 42 }, wantField: "total_diff_lines"},
+		{name: "excerpt_chars", tamper: func(e *LLMChunkIndexEntry) { e.ExcerptChars = 420 }, wantField: "excerpt_chars"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, idx := makeBatched()
+			entry := &idx.ChunkIndex[2]
+			targetID := entry.ChunkID
+			wantBatch := fmt.Sprintf("batch %d", entry.BatchIndex)
+			tc.tamper(entry)
+			err := ValidateLLMInputAgainstManifest(m, idx)
+			if err == nil {
+				t.Fatalf("expected error for tampered chunk_index %s, got nil", tc.name)
+			}
+			msg := err.Error()
+			for _, want := range []string{wantBatch, targetID, tc.wantField} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("error %q missing expected substring %q", msg, want)
+				}
+			}
+		})
+	}
+}
+
+func TestBatchedFileContentTampering(t *testing.T) {
+	makeBatched := func() (Manifest, LLMInputBundle) {
+		c1 := makeChunk("c_0001", "a.go", "return 1")
+		c1.OldPath = "old_a.go"
+		c2 := makeChunk("c_0002", "b.go", "return 2")
+		c3 := makeChunk("c_0003", "c.go", "return 3")
+		m := makeTestManifest(c1, c2, c3)
+		return m, BuildLLMInput(m, LLMInputOptions{BatchSize: 2, MaxBatchChars: 100000})
+	}
+
+	cases := []struct {
+		name      string
+		tamper    func(*LLMChunk)
+		wantField string
+	}{
+		{name: "path", tamper: func(c *LLMChunk) { c.Path = "evil.go" }, wantField: "path"},
+		{name: "old_path", tamper: func(c *LLMChunk) { c.OldPath = "evil_old.go" }, wantField: "old_path"},
+		{name: "symbol", tamper: func(c *LLMChunk) { c.Symbol = "TamperedFn" }, wantField: "symbol"},
+		{name: "language", tamper: func(c *LLMChunk) { c.Language = "python" }, wantField: "language"},
+		{name: "kind", tamper: func(c *LLMChunk) { c.Kind = "file" }, wantField: "kind"},
+		{name: "change_type", tamper: func(c *LLMChunk) { c.ChangeType = "deleted" }, wantField: "change_type"},
+		{name: "mapping_status", tamper: func(c *LLMChunk) { c.MappingStatus = MappingFallback }, wantField: "mapping_status"},
+		{name: "is_binary", tamper: func(c *LLMChunk) { c.IsBinary = true }, wantField: "is_binary"},
+		{name: "truncated", tamper: func(c *LLMChunk) { c.Truncated = true }, wantField: "truncated"},
+		{name: "total_diff_lines", tamper: func(c *LLMChunk) { c.TotalDiffLines = 99 }, wantField: "total_diff_lines"},
+		{name: "excerpt_chars", tamper: func(c *LLMChunk) { c.ExcerptChars = 999 }, wantField: "excerpt_chars"},
+		{name: "diff_excerpt code modified", tamper: func(c *LLMChunk) { c.DiffExcerpt[0].Code = "return 999" }, wantField: "diff_excerpt"},
+		{name: "diff_excerpt line type modified", tamper: func(c *LLMChunk) { c.DiffExcerpt[0].Type = "deleted" }, wantField: "diff_excerpt"},
+		{name: "diff_excerpt length mismatch", tamper: func(c *LLMChunk) { c.DiffExcerpt = nil }, wantField: "diff_excerpt"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, bundle := makeBatched()
+			batchIdx := 1
+			expectedBatch := bundle.Index.Batching.Batches[batchIdx]
+			bf := &bundle.Batches[batchIdx]
+			targetID := bf.Chunks[0].ChunkID
+			wantBatch := fmt.Sprintf("batch %d", expectedBatch.BatchIndex)
+			tc.tamper(&bf.Chunks[0])
+
+			if err := ValidateBatchAllocation(m, bundle); err == nil {
+				t.Fatalf("ValidateBatchAllocation expected error for tampered %s, got nil", tc.name)
+			} else {
+				msg := err.Error()
+				for _, want := range []string{wantBatch, targetID, tc.wantField} {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("ValidateBatchAllocation error %q missing expected substring %q", msg, want)
+					}
+				}
+			}
+
+			errs := ValidateBatchFileAgainstManifest(m, bundle.Index, expectedBatch, *bf)
+			if len(errs) == 0 {
+				t.Fatalf("ValidateBatchFileAgainstManifest expected error for tampered %s, got none", tc.name)
+			}
+			for _, want := range []string{wantBatch, targetID, tc.wantField} {
+				if !strings.Contains(errs[0], want) {
+					t.Fatalf("ValidateBatchFileAgainstManifest error %q missing expected substring %q", errs[0], want)
+				}
+			}
+		})
+	}
+}
+
+func TestCustomMaxLineCharsSchemaRoundTrip(t *testing.T) {
+	m := makeTestManifest(
+		makeChunk("c_0001", "long.go", strings.Repeat("a", 300)),
+		makeChunk("c_0002", "short.go", "return 1"),
+	)
+	bundle := BuildLLMInput(m, LLMInputOptions{
+		MaxLineChars:  120,
+		BatchSize:     10,
+		MaxBatchChars: 10000,
+	})
+
+	if bundle.Index.Batching.MaxLineChars != 120 {
+		t.Fatalf("expected MaxLineChars=120, got %d", bundle.Index.Batching.MaxLineChars)
+	}
+	if !bundle.Index.Chunks[0].Truncated {
+		t.Fatal("expected long line chunk to be truncated")
+	}
+
+	raw, err := json.Marshal(bundle.Index)
+	if err != nil {
+		t.Fatalf("marshal bundle.Index failed: %v", err)
+	}
+	if err := schema.ValidateLLMInput(raw); err != nil {
+		t.Fatalf("schema.ValidateLLMInput failed: %v", err)
+	}
+	if err := ValidateBatchAllocation(m, bundle); err != nil {
+		t.Fatalf("ValidateBatchAllocation failed: %v", err)
+	}
+
+	var roundTripped LLMInput
+	if err := json.Unmarshal(raw, &roundTripped); err != nil {
+		t.Fatalf("unmarshal bundle.Index failed: %v", err)
+	}
+	if roundTripped.Batching.MaxLineChars != 120 {
+		t.Fatalf("expected round-tripped MaxLineChars=120, got %d", roundTripped.Batching.MaxLineChars)
+	}
+	if err := ValidateBatchAllocation(m, LLMInputBundle{Index: roundTripped}); err != nil {
+		t.Fatalf("ValidateBatchAllocation on round-tripped index failed: %v", err)
 	}
 }

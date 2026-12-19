@@ -176,6 +176,7 @@ type LLMBatching struct {
 	MaxCharsPerBatch  int        `json:"max_chars_per_batch"`
 	MaxExcerptLines   int        `json:"max_excerpt_lines"`
 	MaxExcerptChars   int        `json:"max_excerpt_chars"`
+	MaxLineChars      int        `json:"max_line_chars,omitempty"`
 	Batches           []LLMBatch `json:"batches"`
 }
 

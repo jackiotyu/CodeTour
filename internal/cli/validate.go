@@ -46,7 +46,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	llmArtifacts, llmErrs, err := loadAndValidateLLMArtifacts(m, llmPath, explicitLLM)
 	if err != nil {
 		if len(llmErrs) > 0 {
-			fmt.Fprintf(stderr, "Batch summary validation FAILED (%d issue(s)):\n", len(llmErrs))
+			fmt.Fprintf(stderr, "LLM artifacts validation FAILED (%d issue(s)):\n", len(llmErrs))
 			for _, e := range llmErrs {
 				fmt.Fprintf(stderr, "  - %s\n", e)
 			}

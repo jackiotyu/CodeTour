@@ -15,11 +15,8 @@ import (
 )
 
 type validatedLLMArtifacts struct {
-	Present    bool
 	Mode       string
 	BatchCount int
-	LLM        manifest.LLMInput
-	Summaries  []tour.BatchSummary
 }
 
 func loadAndValidateLLMArtifacts(m manifest.Manifest, llmPath string, explicit bool) (validatedLLMArtifacts, []string, error) {
@@ -42,36 +39,25 @@ func loadAndValidateLLMArtifacts(m manifest.Manifest, llmPath string, explicit b
 	}
 
 	if err := schema.ValidateLLMInput(llmBytes); err != nil {
-		return validatedLLMArtifacts{}, []string{fmt.Sprintf("llm-input schema validation failed: %v", err)}, errors.New("llm-input validation failed")
+		return validatedLLMArtifacts{}, []string{fmt.Sprintf("llm-input schema validation failed: %v", err)}, errors.New("LLM artifacts validation failed")
 	}
 
 	if err := manifest.ValidateLLMInputAgainstManifest(m, llm); err != nil {
-		return validatedLLMArtifacts{}, []string{err.Error()}, errors.New("llm-input validation failed")
+		return validatedLLMArtifacts{}, []string{err.Error()}, errors.New("LLM artifacts validation failed")
 	}
 
-	var summaries []tour.BatchSummary
+	var batchCount int
 	if llm.Mode == manifest.LLMModeBatched {
 		baseDir := filepath.Dir(llmPath)
-		var errs []string
-		if inputErrs, err := tour.ValidateBatchInputFiles(m, llm, baseDir); err != nil {
-			errs = append(errs, inputErrs...)
+		summaries, errs, err := tour.ValidateBatchedArtifacts(m, llm, baseDir)
+		if err != nil {
+			return validatedLLMArtifacts{}, errs, fmt.Errorf("LLM artifacts validation failed with %d error(s)", len(errs))
 		}
-		var sErrs []string
-		var sErr error
-		summaries, sErrs, sErr = tour.ValidateAllBatchSummaries(m, llm, baseDir)
-		if sErr != nil {
-			errs = append(errs, sErrs...)
-		}
-		if len(errs) > 0 {
-			return validatedLLMArtifacts{}, errs, fmt.Errorf("batch artifact validation failed with %d error(s)", len(errs))
-		}
+		batchCount = len(summaries)
 	}
 
 	return validatedLLMArtifacts{
-		Present:    true,
 		Mode:       llm.Mode,
-		BatchCount: len(summaries),
-		LLM:        llm,
-		Summaries:  summaries,
+		BatchCount: batchCount,
 	}, nil, nil
 }

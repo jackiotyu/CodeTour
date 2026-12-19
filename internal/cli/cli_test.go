@@ -499,17 +499,43 @@ func prepareBatchedFixture(t *testing.T) (outDir string, m manifest.Manifest, ll
 	return outDir, m, llm, tourPath
 }
 
-func assertValidateAndRenderReject(t *testing.T, outDir, tourPath string) {
+func assertValidateAndRenderReject(t *testing.T, outDir, tourPath string, wantSubstrings ...string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
 	if code := Run([]string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--tour", tourPath}, &stdout, &stderr); code == 0 {
 		t.Fatalf("expected validate to fail, stdout=%s", stdout.String())
 	}
+	vErr := stderr.String()
+	if !strings.Contains(vErr, "LLM artifacts validation FAILED") {
+		t.Fatalf("expected validate stderr to contain %q, got:\n%s", "LLM artifacts validation FAILED", vErr)
+	}
+	if strings.Contains(vErr, "Batch summary validation FAILED") {
+		t.Fatalf("validate stderr must not contain legacy label %q, got:\n%s", "Batch summary validation FAILED", vErr)
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(vErr, want) {
+			t.Fatalf("expected validate stderr to contain %q, got:\n%s", want, vErr)
+		}
+	}
+
 	stdout.Reset()
 	stderr.Reset()
 	if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
 		t.Fatalf("expected render to fail, stdout=%s", stdout.String())
 	}
+	rErr := stderr.String()
+	if !strings.Contains(rErr, "error: LLM artifacts failed validation") {
+		t.Fatalf("expected render stderr to contain %q, got:\n%s", "error: LLM artifacts failed validation", rErr)
+	}
+	if strings.Contains(rErr, "batch summaries failed validation") {
+		t.Fatalf("render stderr must not contain legacy label %q, got:\n%s", "batch summaries failed validation", rErr)
+	}
+	for _, want := range wantSubstrings {
+		if !strings.Contains(rErr, want) {
+			t.Fatalf("expected render stderr to contain %q, got:\n%s", want, rErr)
+		}
+	}
+
 	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("report.html must not exist after rejected render, stat err=%v", err)
 	}
@@ -527,8 +553,9 @@ func writeJSONBytes(t *testing.T, path string, data []byte, marshalErr error) {
 
 func TestSingleModeTamperedLLMInputRejected(t *testing.T) {
 	cases := []struct {
-		name   string
-		mutate func(llm *manifest.LLMInput)
+		name      string
+		mutate    func(llm *manifest.LLMInput)
+		wantField string
 	}{
 		{
 			name: "residual_batch_file_and_summary_file",
@@ -549,15 +576,73 @@ func TestSingleModeTamperedLLMInputRejected(t *testing.T) {
 				llm.Chunks[1] = llm.Chunks[0]
 			},
 		},
+		{
+			name: "tampered_path",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[0].Path = "tampered.go"
+			},
+			wantField: "path",
+		},
+		{
+			name: "tampered_symbol",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[0].Symbol = "TamperedSymbol"
+			},
+			wantField: "symbol",
+		},
+		{
+			name: "tampered_language",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[0].Language = "python"
+			},
+			wantField: "language",
+		},
+		{
+			name: "tampered_kind",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[0].Kind = "method"
+			},
+			wantField: "kind",
+		},
+		{
+			name: "tampered_change_type",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[0].ChangeType = "added"
+			},
+			wantField: "change_type",
+		},
+		{
+			name: "tampered_mapping_status",
+			mutate: func(llm *manifest.LLMInput) {
+				llm.Chunks[0].MappingStatus = manifest.MappingFallback
+			},
+			wantField: "mapping_status",
+		},
+		{
+			name: "tampered_diff_excerpt",
+			mutate: func(llm *manifest.LLMInput) {
+				if len(llm.Chunks[0].DiffExcerpt) == 0 {
+					llm.Chunks[0].DiffExcerpt = []manifest.LLMDiffLine{{Type: "added", Code: "tampered"}}
+					return
+				}
+				llm.Chunks[0].DiffExcerpt[0].Code = "tampered diff line"
+			},
+			wantField: "diff_excerpt",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			outDir, _, llm, tourPath := prepareSingleFixture(t)
+			chunkID := llm.Chunks[0].ChunkID
 			tc.mutate(&llm)
 			data, err := json.MarshalIndent(llm, "", "  ")
 			writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
-			assertValidateAndRenderReject(t, outDir, tourPath)
+			if tc.wantField != "" {
+				assertValidateAndRenderReject(t, outDir, tourPath, chunkID, tc.wantField)
+			} else {
+				assertValidateAndRenderReject(t, outDir, tourPath)
+			}
 		})
 	}
 }
@@ -617,9 +702,27 @@ func TestOversizedBatchSummaryRejected(t *testing.T) {
 }
 
 func TestBatchedModeTamperedLLMInputAndBatchFileRejected(t *testing.T) {
+	mutateBatch001Chunk := func(fn func(c *manifest.LLMChunk)) func(t *testing.T, outDir string, llm *manifest.LLMInput) {
+		return func(t *testing.T, outDir string, llm *manifest.LLMInput) {
+			bPath := filepath.Join(outDir, filepath.FromSlash(llm.Batching.Batches[0].File))
+			bb, err := os.ReadFile(bPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var bf manifest.LLMBatchFile
+			if err := json.Unmarshal(bb, &bf); err != nil {
+				t.Fatal(err)
+			}
+			fn(&bf.Chunks[0])
+			data, err := json.MarshalIndent(bf, "", "  ")
+			writeJSONBytes(t, bPath, data, err)
+		}
+	}
+
 	cases := []struct {
-		name   string
-		mutate func(t *testing.T, outDir string, llm *manifest.LLMInput)
+		name      string
+		mutate    func(t *testing.T, outDir string, llm *manifest.LLMInput)
+		wantField string
 	}{
 		{
 			name: "missing_chunk_in_llm_input",
@@ -679,17 +782,174 @@ func TestBatchedModeTamperedLLMInputAndBatchFileRejected(t *testing.T) {
 				writeJSONBytes(t, bPath, data, err)
 			},
 		},
+		{
+			name: "tampered_batch_001_path",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				c.Path = "tampered.go"
+			}),
+			wantField: "path",
+		},
+		{
+			name: "tampered_batch_001_symbol",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				c.Symbol = "TamperedSymbol"
+			}),
+			wantField: "symbol",
+		},
+		{
+			name: "tampered_batch_001_language",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				c.Language = "python"
+			}),
+			wantField: "language",
+		},
+		{
+			name: "tampered_batch_001_kind",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				c.Kind = "method"
+			}),
+			wantField: "kind",
+		},
+		{
+			name: "tampered_batch_001_change_type",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				c.ChangeType = "added"
+			}),
+			wantField: "change_type",
+		},
+		{
+			name: "tampered_batch_001_mapping_status",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				c.MappingStatus = manifest.MappingFallback
+			}),
+			wantField: "mapping_status",
+		},
+		{
+			name: "tampered_batch_001_diff_excerpt",
+			mutate: mutateBatch001Chunk(func(c *manifest.LLMChunk) {
+				if len(c.DiffExcerpt) == 0 {
+					c.DiffExcerpt = []manifest.LLMDiffLine{{Type: "added", Code: "tampered"}}
+					return
+				}
+				c.DiffExcerpt[0].Code = "tampered diff line"
+			}),
+			wantField: "diff_excerpt",
+		},
+		{
+			name: "tampered_chunk_index_path",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].Path = "tampered.go"
+			},
+			wantField: "path",
+		},
+		{
+			name: "tampered_chunk_index_symbol",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].Symbol = "TamperedSymbol"
+			},
+			wantField: "symbol",
+		},
+		{
+			name: "tampered_chunk_index_language",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].Language = "python"
+			},
+			wantField: "language",
+		},
+		{
+			name: "tampered_chunk_index_kind",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].Kind = "method"
+			},
+			wantField: "kind",
+		},
+		{
+			name: "tampered_chunk_index_change_type",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].ChangeType = "added"
+			},
+			wantField: "change_type",
+		},
+		{
+			name: "tampered_chunk_index_mapping_status",
+			mutate: func(_ *testing.T, _ string, llm *manifest.LLMInput) {
+				llm.ChunkIndex[0].MappingStatus = manifest.MappingFallback
+			},
+			wantField: "mapping_status",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			outDir, _, llm, tourPath := prepareBatchedFixture(t)
+			chunkID := llm.Batching.Batches[0].ChunkIDs[0]
 			tc.mutate(t, outDir, &llm)
 			data, err := json.MarshalIndent(llm, "", "  ")
 			writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, err)
-			assertValidateAndRenderReject(t, outDir, tourPath)
+			if tc.wantField != "" {
+				assertValidateAndRenderReject(t, outDir, tourPath, chunkID, tc.wantField)
+			} else {
+				assertValidateAndRenderReject(t, outDir, tourPath)
+			}
 		})
 	}
+}
+
+func TestMalformedAndTrailingJSONInLLMInputRejected(t *testing.T) {
+	t.Run("trailing_json_content", func(t *testing.T) {
+		outDir, _, llm, tourPath := prepareSingleFixture(t)
+		data, err := json.MarshalIndent(llm, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = append(data, []byte("\n{\"extra\": true}\n")...)
+		writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), data, nil)
+
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--tour", tourPath}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected validate to fail on trailing JSON content, stdout=%s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "trailing content") {
+			t.Fatalf("expected trailing content error in validate stderr, got:\n%s", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected render to fail on trailing JSON content, stdout=%s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "trailing content") {
+			t.Fatalf("expected trailing content error in render stderr, got:\n%s", stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("report.html must not exist after rejected render, stat err=%v", err)
+		}
+	})
+
+	t.Run("malformed_json", func(t *testing.T) {
+		outDir, _, _, tourPath := prepareSingleFixture(t)
+		writeJSONBytes(t, filepath.Join(outDir, "llm-input.json"), []byte(`{"schema_version": "1.0",`), nil)
+
+		var stdout, stderr bytes.Buffer
+		if code := Run([]string{"validate", "--manifest", filepath.Join(outDir, "manifest.json"), "--tour", tourPath}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected validate to fail on malformed JSON, stdout=%s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "parse llm-input") {
+			t.Fatalf("expected parse llm-input error in validate stderr, got:\n%s", stderr.String())
+		}
+
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected render to fail on malformed JSON, stdout=%s", stdout.String())
+		}
+		if !strings.Contains(stderr.String(), "parse llm-input") {
+			t.Fatalf("expected parse llm-input error in render stderr, got:\n%s", stderr.String())
+		}
+		if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("report.html must not exist after rejected render, stat err=%v", err)
+		}
+	})
 }
 
 func TestPathEscapeInBatchArtifactsRejected(t *testing.T) {
