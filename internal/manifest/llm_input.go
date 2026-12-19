@@ -5,7 +5,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -235,7 +235,7 @@ func ValidateArtifactRelPath(rel string) (string, error) {
 	if len(rel) >= 2 && isASCIIAlpha(rel[0]) && rel[1] == ':' {
 		return "", fmt.Errorf("artifact path %q must not include a Windows drive prefix", rel)
 	}
-	for _, seg := range strings.Split(rel, "/") {
+	for seg := range strings.SplitSeq(rel, "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("artifact path %q must not contain '..' segment", rel)
 		}
@@ -317,7 +317,7 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		}
 	}
 	if len(missing) > 0 {
-		sort.Strings(missing)
+		slices.Sort(missing)
 		return fmt.Errorf("manifest chunk_ids missing from batches: %v", missing)
 	}
 
@@ -363,7 +363,7 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 			}
 		}
 		if len(missingInline) > 0 {
-			sort.Strings(missingInline)
+			slices.Sort(missingInline)
 			return fmt.Errorf("manifest chunk_ids missing from single mode inline chunks: %v", missingInline)
 		}
 		return nil
@@ -423,7 +423,7 @@ func ValidateLLMInputAgainstManifest(m Manifest, llm LLMInput) error {
 		}
 	}
 	if len(missingIndex) > 0 {
-		sort.Strings(missingIndex)
+		slices.Sort(missingIndex)
 		return fmt.Errorf("manifest chunk_ids missing from chunk_index: %v", missingIndex)
 	}
 	return nil
@@ -522,23 +522,14 @@ func buildExcerpt(hunks []DiffHunk, maxLines, maxChars, maxLineChars int) (excer
 
 	// Keep head and tail lines within both line and rune budgets.
 	truncated = true
-	headLimit := maxLines * 2 / 3
-	if headLimit < 1 {
-		headLimit = 1
-	}
-	tailLimit := maxLines - headLimit - 1
-	if tailLimit < 0 {
-		tailLimit = 0
-	}
+	headLimit := max(maxLines*2/3, 1)
+	tailLimit := max(maxLines-headLimit-1, 0)
 	if headLimit >= len(all) {
 		headLimit = len(all)
 		tailLimit = 0
 	}
 
-	headBudget := maxChars * 2 / 3
-	if headBudget < 1 {
-		headBudget = 1
-	}
+	headBudget := max(maxChars*2/3, 1)
 
 	out := make([]LLMDiffLine, 0, maxLines)
 	usedChars := 0
@@ -584,8 +575,8 @@ func buildExcerpt(hunks []DiffHunk, maxLines, maxChars, maxLineChars int) (excer
 			Code: fmt.Sprintf("... [excerpt truncated: %d diff lines omitted] ...", omitted),
 		})
 	}
-	for i := len(tailRev) - 1; i >= 0; i-- {
-		out = append(out, tailRev[i])
+	for _, t := range slices.Backward(tailRev) {
+		out = append(out, t)
 	}
 
 	return out, totalLines, countRunes(out), truncated

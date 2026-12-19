@@ -9,7 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -172,7 +172,7 @@ func ValidateBatchSummary(m manifest.Manifest, expectedBatch manifest.LLMBatch, 
 		}
 	}
 	if len(missing) > 0 {
-		sort.Strings(missing)
+		slices.Sort(missing)
 		errs = append(errs, fmt.Sprintf("batch %d summary missing chunk_ids: %v", expectedBatch.BatchIndex, missing))
 	}
 

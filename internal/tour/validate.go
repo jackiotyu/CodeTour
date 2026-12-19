@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 
 	"github.com/codetour/codetour/internal/manifest"
 	"github.com/codetour/codetour/internal/schema"
@@ -69,7 +69,7 @@ func Validate(m manifest.Manifest, tourJSON []byte) (*Tour, []string, error) {
 		}
 	}
 	if len(missing) > 0 {
-		sort.Strings(missing)
+		slices.Sort(missing)
 		errs = append(errs, fmt.Sprintf("missing chunk_ids not covered by any section: %v", missing))
 	}
 

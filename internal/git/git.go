@@ -339,9 +339,8 @@ func listUntracked(repoRoot string) ([]string, error) {
 	if out == "" {
 		return nil, nil
 	}
-	parts := strings.Split(out, "\x00")
 	var files []string
-	for _, p := range parts {
+	for p := range strings.SplitSeq(out, "\x00") {
 		if p != "" {
 			files = append(files, filepath.ToSlash(p))
 		}

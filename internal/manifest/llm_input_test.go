@@ -3,6 +3,7 @@ package manifest
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -175,7 +176,7 @@ func TestValidateBatchAllocationCatchesDuplicatesAndOmissions(t *testing.T) {
 
 	// Inject duplicate chunk ID in batch 2.
 	dup := bundle
-	dup.Index.Batching.Batches = append([]LLMBatch(nil), bundle.Index.Batching.Batches...)
+	dup.Index.Batching.Batches = slices.Clone(bundle.Index.Batching.Batches)
 	dup.Index.Batching.Batches[1].ChunkIDs = []string{"c_0001", "c_0003"}
 	dup.Index.Batching.Batches[1].ChunkCount = 2
 	if err := ValidateBatchAllocation(m, dup); err == nil || !strings.Contains(err.Error(), "multiple batches") {

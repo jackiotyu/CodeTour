@@ -43,7 +43,7 @@ func Parse(src []byte, isTSX bool) parser.ParseResult {
 	}
 
 	count := root.NamedChildCount()
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		child := root.NamedChild(i)
 		if child == nil {
 			continue
@@ -68,7 +68,7 @@ func collectErrorRanges(node *sitter.Node, ranges *[][2]int) {
 		return
 	}
 	count := node.ChildCount()
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		collectErrorRanges(node.Child(i), ranges)
 	}
 }
@@ -146,7 +146,7 @@ func extractTopLevel(node *sitter.Node, src []byte, out *[]parser.ASTNode) {
 
 func extractClassMembers(body *sitter.Node, className string, src []byte, out *[]parser.ASTNode) {
 	count := body.NamedChildCount()
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		member := body.NamedChild(i)
 		if member == nil {
 			continue
@@ -190,7 +190,7 @@ func extractClassMembers(body *sitter.Node, className string, src []byte, out *[
 func extractVariableDecl(decl *sitter.Node, outerStart, outerEnd int, src []byte, out *[]parser.ASTNode) {
 	count := decl.NamedChildCount()
 	emitted := false
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		child := decl.NamedChild(i)
 		if child == nil || child.Kind() != "variable_declarator" {
 			continue

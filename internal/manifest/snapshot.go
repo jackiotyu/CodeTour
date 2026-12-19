@@ -1,8 +1,9 @@
 package manifest
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/codetour/codetour/internal/git"
@@ -14,8 +15,8 @@ func BuildSnapshot(res *git.Result) Snapshot {
 	for _, f := range res.Files {
 		files = append(files, f.Fingerprint)
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].Path < files[j].Path
+	slices.SortFunc(files, func(a, b git.FileFingerprint) int {
+		return cmp.Compare(a.Path, b.Path)
 	})
 	return Snapshot{
 		SchemaVersion: SchemaVersion,

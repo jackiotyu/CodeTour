@@ -1,8 +1,10 @@
 package chunk
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/codetour/codetour/internal/diff"
@@ -128,19 +130,13 @@ func BuildManifest(res *git.Result) manifest.Manifest {
 	}
 
 	// Deterministic sort: path, then first available line, then kind, then symbol.
-	sort.SliceStable(builtChunks, func(i, j int) bool {
-		a, b := builtChunks[i], builtChunks[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		la, lb := chunkSortLine(a), chunkSortLine(b)
-		if la != lb {
-			return la < lb
-		}
-		if a.Kind != b.Kind {
-			return a.Kind < b.Kind
-		}
-		return a.Symbol < b.Symbol
+	slices.SortStableFunc(builtChunks, func(a, b manifest.Chunk) int {
+		return cmp.Or(
+			cmp.Compare(a.Path, b.Path),
+			cmp.Compare(chunkSortLine(a), chunkSortLine(b)),
+			cmp.Compare(a.Kind, b.Kind),
+			cmp.Compare(a.Symbol, b.Symbol),
+		)
 	})
 
 	for i := range builtChunks {
@@ -159,11 +155,10 @@ func BuildManifest(res *git.Result) manifest.Manifest {
 	m.Stats.FilesTotal = len(m.Files)
 	m.Stats.ChunksTotal = len(m.Chunks)
 
-	langs := make([]string, 0, len(langSet))
-	for l := range langSet {
-		langs = append(langs, l)
+	langs := slices.Sorted(maps.Keys(langSet))
+	if langs == nil {
+		langs = []string{}
 	}
-	sort.Strings(langs)
 	m.Repository.Languages = langs
 
 	return m
@@ -488,11 +483,8 @@ func splitPureHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, nodes []pa
 	if len(top) <= 1 {
 		return nil
 	}
-	sort.Slice(top, func(i, j int) bool {
-		if top[i].StartLine != top[j].StartLine {
-			return top[i].StartLine < top[j].StartLine
-		}
-		return top[i].EndLine > top[j].EndLine
+	slices.SortFunc(top, func(a, b parser.ASTNode) int {
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(b.EndLine, a.EndLine))
 	})
 
 	lineNum := func(l diff.Line) int {
@@ -613,10 +605,7 @@ func buildSubHunk(lines []manifest.DiffLine, isAdd bool) manifest.DiffHunk {
 	if isAdd {
 		start := lines[0].NewLine
 		end := lines[len(lines)-1].NewLine
-		count := end - start + 1
-		if count < len(lines) {
-			count = len(lines)
-		}
+		count := max(end-start+1, len(lines))
 		return manifest.DiffHunk{
 			Header:   fmt.Sprintf("@@ -0,0 +%d,%d @@", start, count),
 			NewStart: start,
@@ -626,10 +615,7 @@ func buildSubHunk(lines []manifest.DiffLine, isAdd bool) manifest.DiffHunk {
 	}
 	start := lines[0].OldLine
 	end := lines[len(lines)-1].OldLine
-	count := end - start + 1
-	if count < len(lines) {
-		count = len(lines)
-	}
+	count := max(end-start+1, len(lines))
 	return manifest.DiffHunk{
 		Header:   fmt.Sprintf("@@ -%d,%d +0,0 @@", start, count),
 		OldStart: start,
@@ -721,11 +707,8 @@ func touchedNodes(nodes []parser.ASTNode, h diff.Hunk) []parser.ASTNode {
 	for _, n := range seen {
 		out = append(out, n)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].StartLine != out[j].StartLine {
-			return out[i].StartLine < out[j].StartLine
-		}
-		return out[i].EndLine > out[j].EndLine
+	slices.SortFunc(out, func(a, b parser.ASTNode) int {
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(b.EndLine, a.EndLine))
 	})
 	return out
 }
@@ -758,11 +741,8 @@ func deletedOldNodesInHunk(oldAST, newAST parser.ParseResult, h diff.Hunk) []par
 	for _, n := range seen {
 		out = append(out, n)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].StartLine != out[j].StartLine {
-			return out[i].StartLine < out[j].StartLine
-		}
-		return out[i].EndLine > out[j].EndLine
+	slices.SortFunc(out, func(a, b parser.ASTNode) int {
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(b.EndLine, a.EndLine))
 	})
 	return out
 }
@@ -891,7 +871,7 @@ func splitMixedHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, newNodes,
 	}
 
 	var out []manifest.Chunk
-	for slot := 0; slot < totalSlots; slot++ {
+	for slot := range totalSlots {
 		var lines []manifest.DiffLine
 		hasChange := false
 		for i, l := range h.Lines {

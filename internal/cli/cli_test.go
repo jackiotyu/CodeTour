@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -155,7 +156,7 @@ func TestEndToEndCLIAndStaleSnapshotDetection(t *testing.T) {
 	if llm.Mode != manifest.LLMModeSingle {
 		t.Fatalf("expected single mode, got %q", llm.Mode)
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "batches")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "batches")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected no batches directory in single mode, got err=%v", err)
 	}
 
@@ -289,10 +290,10 @@ func TestLargeDiffTwoStageWorkflowEndToEnd(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("second prepare failed (%d): %s", code, stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "batches")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "batches")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected stale batches dir to be removed, got err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "batch-summaries")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "batch-summaries")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected stale batch-summaries dir to be removed, got err=%v", err)
 	}
 }
@@ -336,7 +337,7 @@ func TestFailedOrMissingBatchPreventsReportGeneration(t *testing.T) {
 	if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
 		t.Fatal("expected render to fail when batch summary is missing")
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("report.html must not exist when batch summary is missing")
 	}
 
@@ -363,7 +364,7 @@ func TestFailedOrMissingBatchPreventsReportGeneration(t *testing.T) {
 	if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
 		t.Fatal("expected render to fail when batch summary status is failed")
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("report.html must not exist when batch summary failed")
 	}
 }
@@ -413,7 +414,7 @@ func TestLargeDiffDetectsStaleSnapshotDuringAnalysis(t *testing.T) {
 	if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 || !strings.Contains(stderr.String(), "stale") {
 		t.Fatalf("expected render to detect stale snapshot, code=%d stderr=%s", code, stderr.String())
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("report.html must not exist when snapshot is stale")
 	}
 }
@@ -509,7 +510,7 @@ func assertValidateAndRenderReject(t *testing.T, outDir, tourPath string) {
 	if code := Run([]string{"render", "--input", outDir}, &stdout, &stderr); code == 0 {
 		t.Fatalf("expected render to fail, stdout=%s", stdout.String())
 	}
-	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(outDir, "report.html")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("report.html must not exist after rejected render, stat err=%v", err)
 	}
 }

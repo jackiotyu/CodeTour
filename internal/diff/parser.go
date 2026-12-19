@@ -71,7 +71,7 @@ func Parse(raw string) ([]FileDiff, error) {
 		}
 	}
 
-	for i := 0; i < len(lines); i++ {
+	for i := range lines {
 		line := lines[i]
 
 		if strings.HasPrefix(line, "diff --git ") {
@@ -237,8 +237,8 @@ func readDiffToken(s string) (token, rest string, ok bool) {
 	if idx := strings.Index(s, " b/"); idx >= 0 {
 		return s[:idx], s[idx+1:], true
 	}
-	if idx := strings.IndexByte(s, ' '); idx >= 0 {
-		return s[:idx], s[idx+1:], true
+	if before, after, ok := strings.Cut(s, " "); ok {
+		return before, after, true
 	}
 	return s, "", true
 }
@@ -259,8 +259,8 @@ func parseMarkerPath(raw string) string {
 }
 
 func stripPrefixAB(p, prefix string) string {
-	if strings.HasPrefix(p, prefix) {
-		return strings.TrimPrefix(p, prefix)
+	if after, ok := strings.CutPrefix(p, prefix); ok {
+		return after
 	}
 	return p
 }
@@ -306,12 +306,12 @@ func parseRange(s string, prefix byte) (start, count int, err error) {
 		return 0, 0, fmt.Errorf("expected prefix %q in %q", prefix, s)
 	}
 	body := s[1:]
-	if idx := strings.IndexByte(body, ','); idx >= 0 {
-		start, err = strconv.Atoi(body[:idx])
+	if before, after, ok := strings.Cut(body, ","); ok {
+		start, err = strconv.Atoi(before)
 		if err != nil {
 			return 0, 0, err
 		}
-		count, err = strconv.Atoi(body[idx+1:])
+		count, err = strconv.Atoi(after)
 		if err != nil {
 			return 0, 0, err
 		}

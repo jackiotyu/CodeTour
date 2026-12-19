@@ -22,10 +22,7 @@ func BuildLinks(repoRoot string, c manifest.Chunk) *Links {
 		return nil
 	}
 	abs := filepath.Join(repoRoot, filepath.FromSlash(c.Location.New.Path))
-	line := c.Location.New.StartLine
-	if line < 1 {
-		line = 1
-	}
+	line := max(c.Location.New.StartLine, 1)
 	encoded := encodeFilePath(abs)
 	return &Links{
 		VSCode: fmt.Sprintf("vscode://file/%s:%d", encoded, line),
