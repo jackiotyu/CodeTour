@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/codetour/codetour/internal/diff"
@@ -22,6 +24,94 @@ type mergeKey struct {
 	startLine int // 0 for merged imports
 }
 
+type symbolKey struct {
+	kind   parser.NodeKind
+	symbol string
+}
+
+// nodeIndex provides sorted AST nodes and O(1) symbol lookup for a single file version.
+type nodeIndex struct {
+	nodes    []parser.ASTNode
+	bySymbol map[symbolKey]*parser.ASTNode
+	hasError bool
+	errMsg   string
+	errRange [][2]int
+}
+
+func newNodeIndex(res parser.ParseResult) nodeIndex {
+	idx := nodeIndex{
+		hasError: res.HasError,
+		errMsg:   res.ErrorMsg,
+		errRange: res.ErrorRanges,
+	}
+	if len(res.Nodes) == 0 {
+		return idx
+	}
+	nodes := slices.Clone(res.Nodes)
+	slices.SortFunc(nodes, func(a, b parser.ASTNode) int {
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(b.EndLine, a.EndLine))
+	})
+	bySym := make(map[symbolKey]*parser.ASTNode, len(nodes))
+	for i := range nodes {
+		if nodes[i].Symbol != "" {
+			k := symbolKey{kind: nodes[i].Kind, symbol: nodes[i].Symbol}
+			if _, exists := bySym[k]; !exists {
+				bySym[k] = &nodes[i]
+			}
+		}
+	}
+	idx.nodes = nodes
+	idx.bySymbol = bySym
+	return idx
+}
+
+func (idx nodeIndex) overlapsError(start, end int) bool {
+	for _, er := range idx.errRange {
+		if start <= er[1] && end >= er[0] {
+			return true
+		}
+	}
+	return false
+}
+
+func (idx nodeIndex) findSameSymbol(kind parser.NodeKind, symbol string) *parser.ASTNode {
+	if symbol == "" {
+		return nil
+	}
+	return idx.bySymbol[symbolKey{kind: kind, symbol: symbol}]
+}
+
+// matchNode returns the innermost AST node overlapping [start, end], preferring methods over classes.
+func (idx nodeIndex) matchNode(start, end int) *parser.ASTNode {
+	var best *parser.ASTNode
+	bestSpan := 0
+	for i := range idx.nodes {
+		n := &idx.nodes[i]
+		if n.StartLine > end {
+			break // nodes are sorted by StartLine
+		}
+		if n.EndLine < start {
+			continue
+		}
+		span := n.EndLine - n.StartLine
+		if best == nil {
+			best, bestSpan = n, span
+			continue
+		}
+		if n.Kind == parser.KindMethod && best.Kind == parser.KindClass {
+			best, bestSpan = n, span
+			continue
+		}
+		if n.Kind == parser.KindClass && best.Kind == parser.KindMethod {
+			continue
+		}
+		if span < bestSpan {
+			best, bestSpan = n, span
+		}
+	}
+	return best
+}
+
 // BuildManifest deterministically parses changed files and builds a complete Chunk Manifest.
 func BuildManifest(res *git.Result) manifest.Manifest {
 	m := manifest.Manifest{
@@ -35,20 +125,23 @@ func BuildManifest(res *git.Result) manifest.Manifest {
 			HeadCommit: res.HeadCommit,
 			Languages:  []string{},
 		},
-		Files:  make([]manifest.FileSummary, 0, len(res.Files)),
+		Files:  make([]manifest.FileSummary, len(res.Files)),
 		Chunks: make([]manifest.Chunk, 0),
 	}
 
-	langSet := map[string]struct{}{}
-	var builtChunks []manifest.Chunk
+	type fileResult struct {
+		summary manifest.FileSummary
+		chunks  []manifest.Chunk
+		lang    string
+		isBin   bool
+		astSupp bool
+	}
 
-	for _, cf := range res.Files {
+	results := make([]fileResult, len(res.Files))
+	processFile := func(i int) {
+		cf := res.Files[i]
 		lang := parser.DetectLanguage(cf.Path)
 		astSupported := parser.IsASTSupported(lang)
-		if lang != "" && !cf.IsBinary {
-			langSet[lang] = struct{}{}
-		}
-
 		fs := manifest.FileSummary{
 			Path:         cf.Path,
 			OldPath:      cf.OldPath,
@@ -61,70 +154,92 @@ func BuildManifest(res *git.Result) manifest.Manifest {
 		}
 
 		var fileChunks []manifest.Chunk
-		if cf.IsBinary || cf.Oversized {
+		switch {
+		case cf.IsBinary || cf.Oversized:
 			reason := "binary file cannot be semantically parsed"
 			if cf.Oversized {
 				reason = "file exceeds max text analysis size limit"
 			}
-			fileChunks = append(fileChunks, manifest.Chunk{
-				Path:          cf.Path,
-				OldPath:       cf.OldPath,
-				Language:      lang,
-				Kind:          string(parser.KindFile),
-				ChangeType:    cf.ChangeType,
-				MappingStatus: manifest.MappingUnavailable,
-				MappingReason: reason,
-				IsBinary:      cf.IsBinary,
-				Truncated:     cf.Oversized,
-				Location:      fileFallbackLocation(cf),
-				DiffHunks:     []manifest.DiffHunk{},
-			})
-		} else if len(cf.Hunks) == 0 {
-			// Pure rename or empty file change: keep explicitly.
+			fileChunks = []manifest.Chunk{{
+				Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+				Kind: string(parser.KindFile), ChangeType: cf.ChangeType,
+				MappingStatus: manifest.MappingUnavailable, MappingReason: reason,
+				IsBinary: cf.IsBinary, Truncated: cf.Oversized,
+				Location: fileFallbackLocation(cf), DiffHunks: []manifest.DiffHunk{},
+			}}
+		case len(cf.Hunks) == 0:
 			status := manifest.MappingFallback
 			if cf.ChangeType == "deleted" {
 				status = manifest.MappingUnavailable
 			}
-			fileChunks = append(fileChunks, manifest.Chunk{
-				Path:          cf.Path,
-				OldPath:       cf.OldPath,
-				Language:      lang,
-				Kind:          string(parser.KindFile),
-				ChangeType:    cf.ChangeType,
-				MappingStatus: status,
-				MappingReason: "no diff hunks (e.g. rename-only or empty file)",
-				Location:      fileFallbackLocation(cf),
-				DiffHunks:     []manifest.DiffHunk{},
-			})
-		} else {
-			var newAST, oldAST parser.ParseResult
+			fileChunks = []manifest.Chunk{{
+				Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+				Kind: string(parser.KindFile), ChangeType: cf.ChangeType,
+				MappingStatus: status, MappingReason: "no diff hunks (e.g. rename-only or empty file)",
+				Location: fileFallbackLocation(cf), DiffHunks: []manifest.DiffHunk{},
+			}}
+		default:
+			var newIdx, oldIdx nodeIndex
 			if astSupported {
 				if len(cf.NewContent) > 0 {
-					newAST = parseByLanguage(lang, cf.Path, cf.NewContent)
+					newIdx = newNodeIndex(parseByLanguage(lang, cf.Path, cf.NewContent))
 				}
 				if len(cf.OldContent) > 0 {
-					oldPath := cf.OldPath
-					if oldPath == "" {
-						oldPath = cf.Path
-					}
-					oldAST = parseByLanguage(lang, oldPath, cf.OldContent)
+					oldIdx = newNodeIndex(parseByLanguage(lang, oldPathOf(cf), cf.OldContent))
 				}
-				if newAST.HasError {
-					fs.ParseError = newAST.ErrorMsg
-				} else if oldAST.HasError && cf.ChangeType == "deleted" {
-					fs.ParseError = oldAST.ErrorMsg
+				if newIdx.hasError {
+					fs.ParseError = newIdx.errMsg
+				} else if oldIdx.hasError && cf.ChangeType == "deleted" {
+					fs.ParseError = oldIdx.errMsg
 				}
 			}
-			fileChunks = buildFileChunks(cf, lang, astSupported, newAST, oldAST)
+			fileChunks = buildFileChunks(cf, lang, astSupported, newIdx, oldIdx)
 		}
 
 		fs.ChunkCount = len(fileChunks)
-		m.Files = append(m.Files, fs)
-		builtChunks = append(builtChunks, fileChunks...)
+		results[i] = fileResult{summary: fs, chunks: fileChunks, lang: lang, isBin: cf.IsBinary, astSupp: astSupported}
+	}
 
-		if cf.IsBinary {
+	workers := min(runtime.GOMAXPROCS(0), len(res.Files))
+	if workers <= 1 || len(res.Files) < 4 {
+		for i := range res.Files {
+			processFile(i)
+		}
+	} else {
+		jobs := make(chan int, len(res.Files))
+		for i := range res.Files {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					processFile(i)
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	langSet := map[string]struct{}{}
+	totalChunks := 0
+	for i := range results {
+		totalChunks += len(results[i].chunks)
+	}
+	builtChunks := make([]manifest.Chunk, 0, totalChunks)
+
+	for i, r := range results {
+		m.Files[i] = r.summary
+		builtChunks = append(builtChunks, r.chunks...)
+		if r.lang != "" && !r.isBin {
+			langSet[r.lang] = struct{}{}
+		}
+		if r.isBin {
 			m.Stats.BinaryFiles++
-		} else if !astSupported {
+		} else if !r.astSupp {
 			m.Stats.UnsupportedFiles++
 		}
 	}
@@ -133,7 +248,7 @@ func BuildManifest(res *git.Result) manifest.Manifest {
 	slices.SortStableFunc(builtChunks, func(a, b manifest.Chunk) int {
 		return cmp.Or(
 			cmp.Compare(a.Path, b.Path),
-			cmp.Compare(chunkSortLine(a), chunkSortLine(b)),
+			cmp.Compare(chunkStartLine(a), chunkStartLine(b)),
 			cmp.Compare(a.Kind, b.Kind),
 			cmp.Compare(a.Symbol, b.Symbol),
 		)
@@ -154,14 +269,19 @@ func BuildManifest(res *git.Result) manifest.Manifest {
 	m.Chunks = builtChunks
 	m.Stats.FilesTotal = len(m.Files)
 	m.Stats.ChunksTotal = len(m.Chunks)
-
 	langs := slices.Sorted(maps.Keys(langSet))
 	if langs == nil {
 		langs = []string{}
 	}
 	m.Repository.Languages = langs
-
 	return m
+}
+
+func oldPathOf(cf git.ChangedFile) string {
+	if cf.OldPath != "" {
+		return cf.OldPath
+	}
+	return cf.Path
 }
 
 func parseByLanguage(lang, filename string, src []byte) parser.ParseResult {
@@ -177,18 +297,14 @@ func parseByLanguage(lang, filename string, src []byte) parser.ParseResult {
 	}
 }
 
-func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST, oldAST parser.ParseResult) []manifest.Chunk {
+func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newIdx, oldIdx nodeIndex) []manifest.Chunk {
 	var raw []manifest.Chunk
 	merged := map[mergeKey]int{}
+	oldPath := oldPathOf(cf)
 
 	addOrMerge := func(c manifest.Chunk, merge bool, astStart int) {
 		if merge {
-			k := mergeKey{
-				path:      c.Path,
-				kind:      c.Kind,
-				symbol:    c.Symbol,
-				startLine: astStart,
-			}
+			k := mergeKey{path: c.Path, kind: c.Kind, symbol: c.Symbol, startLine: astStart}
 			if c.Kind == string(parser.KindImport) {
 				k.startLine = 0
 			}
@@ -208,6 +324,15 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 		raw = append(raw, c)
 	}
 
+	addFallback := func(changeType string, status manifest.MappingStatus, reason string, hLoc manifest.ChunkLocation, mHunk manifest.DiffHunk) {
+		addOrMerge(manifest.Chunk{
+			Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+			Kind: string(parser.KindHunk), ChangeType: changeType,
+			MappingStatus: status, MappingReason: reason,
+			Location: hLoc, HunkLocations: []manifest.ChunkLocation{hLoc}, DiffHunks: []manifest.DiffHunk{mHunk},
+		}, false, 0)
+	}
+
 	for _, h := range cf.Hunks {
 		mHunk := toManifestHunk(h)
 		hLoc := hunkChunkLocation(cf, h)
@@ -217,25 +342,13 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 			if cf.ChangeType == "deleted" {
 				status = manifest.MappingUnavailable
 			}
-			addOrMerge(manifest.Chunk{
-				Path:          cf.Path,
-				OldPath:       cf.OldPath,
-				Language:      lang,
-				Kind:          string(parser.KindHunk),
-				ChangeType:    cf.ChangeType,
-				MappingStatus: status,
-				MappingReason: "no AST parser for language; hunk-level fallback",
-				Location:      hLoc,
-				HunkLocations: []manifest.ChunkLocation{hLoc},
-				DiffHunks:     []manifest.DiffHunk{mHunk},
-			}, false, 0)
+			addFallback(cf.ChangeType, status, "no AST parser for language; hunk-level fallback", hLoc, mHunk)
 			continue
 		}
 
 		// Pure addition hunk covering multiple top-level AST nodes (e.g. new/untracked file).
-		if isPureAddition(h) && len(newAST.Nodes) > 0 && !newAST.HasError {
-			split := splitPureHunkByAST(cf, lang, h, newAST.Nodes, true)
-			if len(split) > 0 {
+		if isPureType(h, diff.LineAdded) && len(newIdx.nodes) > 0 && !newIdx.hasError {
+			if split := splitPureHunkByAST(cf, lang, h, newIdx.nodes, true); len(split) > 0 {
 				for _, sc := range split {
 					addOrMerge(sc, sc.MappingStatus == manifest.MappingExact, chunkStartLine(sc))
 				}
@@ -243,10 +356,9 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 			}
 		}
 
-		// Pure deletion hunk covering multiple top-level AST nodes (e.g. deleted file).
-		if isPureDeletion(h) && len(oldAST.Nodes) > 0 && !oldAST.HasError {
-			split := splitPureHunkByAST(cf, lang, h, oldAST.Nodes, false)
-			if len(split) > 0 {
+		// Pure deletion hunk for a deleted file.
+		if cf.ChangeType == "deleted" && isPureType(h, diff.LineRemoved) && len(oldIdx.nodes) > 0 && !oldIdx.hasError {
+			if split := splitPureHunkByAST(cf, lang, h, oldIdx.nodes, false); len(split) > 0 {
 				for _, sc := range split {
 					addOrMerge(sc, false, 0)
 				}
@@ -259,71 +371,35 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 
 		// Deleted file: match old AST if clean, always preserve old location and keep New=nil.
 		if cf.ChangeType == "deleted" {
-			if hasOld && len(oldAST.Nodes) > 0 && !oldAST.OverlapsError(oldStart, oldEnd) && !(lang == "go" && oldAST.HasError) {
-				if node := matchNode(oldAST.Nodes, oldStart, oldEnd); node != nil {
-					oldPath := cf.OldPath
-					if oldPath == "" {
-						oldPath = cf.Path
-					}
-					loc := manifest.ChunkLocation{
-						Old: &manifest.SourceLocation{Path: oldPath, StartLine: node.StartLine, EndLine: node.EndLine},
-					}
+			if hasOld && len(oldIdx.nodes) > 0 && !oldIdx.overlapsError(oldStart, oldEnd) && !(lang == "go" && oldIdx.hasError) {
+				if node := oldIdx.matchNode(oldStart, oldEnd); node != nil {
+					loc := manifest.ChunkLocation{Old: &manifest.SourceLocation{Path: oldPath, StartLine: node.StartLine, EndLine: node.EndLine}}
 					astLoc := loc
 					addOrMerge(manifest.Chunk{
-						Path:          cf.Path,
-						OldPath:       cf.OldPath,
-						Language:      lang,
-						Kind:          string(node.Kind),
-						Symbol:        node.Symbol,
-						ChangeType:    "deleted",
+						Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+						Kind: string(node.Kind), Symbol: node.Symbol, ChangeType: "deleted",
 						MappingStatus: manifest.MappingUnavailable,
 						MappingReason: "deleted file has no current source location; showing old AST location",
-						Location:      loc,
-						ASTLocation:   &astLoc,
-						HunkLocations: []manifest.ChunkLocation{hLoc},
-						DiffHunks:     []manifest.DiffHunk{mHunk},
+						Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{hLoc}, DiffHunks: []manifest.DiffHunk{mHunk},
 					}, true, node.StartLine)
 					continue
 				}
 			}
-			addOrMerge(manifest.Chunk{
-				Path:          cf.Path,
-				OldPath:       cf.OldPath,
-				Language:      lang,
-				Kind:          string(parser.KindHunk),
-				ChangeType:    "deleted",
-				MappingStatus: manifest.MappingUnavailable,
-				MappingReason: "deleted file has no current source location",
-				Location:      hLoc,
-				HunkLocations: []manifest.ChunkLocation{hLoc},
-				DiffHunks:     []manifest.DiffHunk{mHunk},
-			}, false, 0)
+			addFallback("deleted", manifest.MappingUnavailable, "deleted file has no current source location", hLoc, mHunk)
 			continue
 		}
 
 		// Standard hunk with added/modified lines on the new side.
 		if hasNew {
-			if (lang == "go" && newAST.HasError) || newAST.OverlapsError(newStart, newEnd) {
-				addOrMerge(manifest.Chunk{
-					Path:          cf.Path,
-					OldPath:       cf.OldPath,
-					Language:      lang,
-					Kind:          string(parser.KindHunk),
-					ChangeType:    cf.ChangeType,
-					MappingStatus: manifest.MappingFallback,
-					MappingReason: "AST parse error overlaps changed lines; hunk-level fallback",
-					Location:      hLoc,
-					HunkLocations: []manifest.ChunkLocation{hLoc},
-					DiffHunks:     []manifest.DiffHunk{mHunk},
-				}, false, 0)
+			if (lang == "go" && newIdx.hasError) || newIdx.overlapsError(newStart, newEnd) {
+				addFallback(cf.ChangeType, manifest.MappingFallback, "AST parse error overlaps changed lines; hunk-level fallback", hLoc, mHunk)
 				continue
 			}
 
-			touched := touchedNodes(newAST.Nodes, h)
-			deletedNodes := deletedOldNodesInHunk(oldAST, newAST, h)
+			touched := touchedNodes(newIdx, h, diff.LineAdded)
+			deletedNodes := deletedOldNodesInHunk(oldIdx, newIdx, h)
 			if len(touched) > 1 || (len(touched) >= 1 && len(deletedNodes) > 0) {
-				splitChunks := splitMixedHunkByAST(cf, lang, h, touched, deletedNodes, oldAST)
-				if len(splitChunks) > 0 {
+				if splitChunks := splitMixedHunkByAST(cf, lang, h, touched, deletedNodes, oldIdx); len(splitChunks) > 0 {
 					for _, sc := range splitChunks {
 						addOrMerge(sc, sc.MappingStatus == manifest.MappingExact, chunkStartLine(sc))
 					}
@@ -331,16 +407,10 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 				}
 			}
 
-			if node := matchNode(newAST.Nodes, newStart, newEnd); node != nil {
-				loc := manifest.ChunkLocation{
-					New: &manifest.SourceLocation{Path: cf.Path, StartLine: node.StartLine, EndLine: node.EndLine},
-				}
-				if hasOld && len(oldAST.Nodes) > 0 && !oldAST.HasError {
-					if oldNode := findSameSymbol(oldAST.Nodes, node.Kind, node.Symbol); oldNode != nil {
-						oldPath := cf.OldPath
-						if oldPath == "" {
-							oldPath = cf.Path
-						}
+			if node := newIdx.matchNode(newStart, newEnd); node != nil {
+				loc := manifest.ChunkLocation{New: &manifest.SourceLocation{Path: cf.Path, StartLine: node.StartLine, EndLine: node.EndLine}}
+				if hasOld && len(oldIdx.nodes) > 0 && !oldIdx.hasError {
+					if oldNode := oldIdx.findSameSymbol(node.Kind, node.Symbol); oldNode != nil {
 						loc.Old = &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine}
 					} else {
 						loc.Old = hLoc.Old
@@ -348,51 +418,36 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 				}
 				astLoc := loc
 				addOrMerge(manifest.Chunk{
-					Path:          cf.Path,
-					OldPath:       cf.OldPath,
-					Language:      lang,
-					Kind:          string(node.Kind),
-					Symbol:        node.Symbol,
-					ChangeType:    cf.ChangeType,
+					Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+					Kind: string(node.Kind), Symbol: node.Symbol, ChangeType: cf.ChangeType,
 					MappingStatus: manifest.MappingExact,
-					Location:      loc,
-					ASTLocation:   &astLoc,
-					HunkLocations: []manifest.ChunkLocation{hLoc},
-					DiffHunks:     []manifest.DiffHunk{mHunk},
+					Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{hLoc}, DiffHunks: []manifest.DiffHunk{mHunk},
 				}, true, node.StartLine)
 				continue
 			}
 		}
 
-		// Pure deletion hunk inside a still-existing file.
+		// Pure deletion hunk (possibly with context lines) inside a still-existing file.
 		if !hasNew && hasOld {
-			if (lang == "go" && oldAST.HasError) || oldAST.OverlapsError(oldStart, oldEnd) {
-				addOrMerge(manifest.Chunk{
-					Path:          cf.Path,
-					OldPath:       cf.OldPath,
-					Language:      lang,
-					Kind:          string(parser.KindHunk),
-					ChangeType:    "deleted",
-					MappingStatus: manifest.MappingFallback,
-					MappingReason: "old AST parse error; hunk-level fallback",
-					Location:      hLoc,
-					HunkLocations: []manifest.ChunkLocation{hLoc},
-					DiffHunks:     []manifest.DiffHunk{mHunk},
-				}, false, 0)
+			if (lang == "go" && oldIdx.hasError) || oldIdx.overlapsError(oldStart, oldEnd) {
+				addFallback("deleted", manifest.MappingFallback, "old AST parse error; hunk-level fallback", hLoc, mHunk)
 				continue
 			}
-			if oldNode := matchNode(oldAST.Nodes, oldStart, oldEnd); oldNode != nil {
-				oldPath := cf.OldPath
-				if oldPath == "" {
-					oldPath = cf.Path
+			touchedOld := touchedNodes(oldIdx, h, diff.LineRemoved)
+			if len(touchedOld) > 1 {
+				if split := splitDeletionHunkByAST(cf, lang, h, touchedOld, newIdx, oldIdx); len(split) > 0 {
+					for _, sc := range split {
+						addOrMerge(sc, sc.MappingStatus == manifest.MappingExact, chunkStartLine(sc))
+					}
+					continue
 				}
-				loc := manifest.ChunkLocation{
-					Old: &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine},
-				}
+			}
+			if oldNode := oldIdx.matchNode(oldStart, oldEnd); oldNode != nil {
+				loc := manifest.ChunkLocation{Old: &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine}}
 				status := manifest.MappingUnavailable
 				reason := "removed AST node has no current source location"
 				changeType := "deleted"
-				if newNode := findSameSymbol(newAST.Nodes, oldNode.Kind, oldNode.Symbol); newNode != nil {
+				if newNode := newIdx.findSameSymbol(oldNode.Kind, oldNode.Symbol); newNode != nil {
 					loc.New = &manifest.SourceLocation{Path: cf.Path, StartLine: newNode.StartLine, EndLine: newNode.EndLine}
 					status = manifest.MappingExact
 					reason = ""
@@ -400,92 +455,62 @@ func buildFileChunks(cf git.ChangedFile, lang string, astSupported bool, newAST,
 				}
 				astLoc := loc
 				addOrMerge(manifest.Chunk{
-					Path:          cf.Path,
-					OldPath:       cf.OldPath,
-					Language:      lang,
-					Kind:          string(oldNode.Kind),
-					Symbol:        oldNode.Symbol,
-					ChangeType:    changeType,
-					MappingStatus: status,
-					MappingReason: reason,
-					Location:      loc,
-					ASTLocation:   &astLoc,
-					HunkLocations: []manifest.ChunkLocation{hLoc},
-					DiffHunks:     []manifest.DiffHunk{mHunk},
-				}, status == manifest.MappingExact, func() int {
-					if loc.New != nil {
-						return loc.New.StartLine
-					}
-					return oldNode.StartLine
-				}())
+					Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+					Kind: string(oldNode.Kind), Symbol: oldNode.Symbol, ChangeType: changeType,
+					MappingStatus: status, MappingReason: reason,
+					Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{hLoc}, DiffHunks: []manifest.DiffHunk{mHunk},
+				}, status == manifest.MappingExact, chunkStartLine(manifest.Chunk{Location: loc}))
 				continue
 			}
 		}
 
 		// Final fallback: keep as hunk chunk so no changed line is ever dropped.
-		addOrMerge(manifest.Chunk{
-			Path:          cf.Path,
-			OldPath:       cf.OldPath,
-			Language:      lang,
-			Kind:          string(parser.KindHunk),
-			ChangeType:    cf.ChangeType,
-			MappingStatus: manifest.MappingFallback,
-			MappingReason: "no matching AST node; hunk-level fallback",
-			Location:      hLoc,
-			HunkLocations: []manifest.ChunkLocation{hLoc},
-			DiffHunks:     []manifest.DiffHunk{mHunk},
-		}, false, 0)
+		addFallback(cf.ChangeType, manifest.MappingFallback, "no matching AST node; hunk-level fallback", hLoc, mHunk)
 	}
 
 	return raw
 }
 
-func isPureAddition(h diff.Hunk) bool {
+func isPureType(h diff.Hunk, want diff.LineType) bool {
 	if len(h.Lines) == 0 {
 		return false
 	}
 	for _, l := range h.Lines {
-		if l.Type != diff.LineAdded {
+		if l.Type != want {
 			return false
 		}
 	}
 	return true
 }
 
-func isPureDeletion(h diff.Hunk) bool {
-	if len(h.Lines) == 0 {
-		return false
-	}
-	for _, l := range h.Lines {
-		if l.Type != diff.LineRemoved {
-			return false
-		}
-	}
-	return true
-}
-
-// splitPureHunkByAST splits a pure-add or pure-delete hunk into top-level AST node chunks,
-// keeping any uncovered lines (e.g. standalone comments/blank lines) in a fallback hunk chunk.
-func splitPureHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, nodes []parser.ASTNode, isAdd bool) []manifest.Chunk {
-	if len(nodes) == 0 || len(h.Lines) == 0 {
-		return nil
-	}
-
-	// Collect top-level non-class-member nodes; if a class has methods, keep the class span so
-	// added/deleted files don't emit duplicate overlapping lines for class + method.
+// selectTopLevelNodes returns non-enclosed AST nodes sorted by (StartLine, -EndLine).
+// Unlike filtering by Parent != "", this keeps Go methods (whose struct doesn't enclose them)
+// while collapsing TS/TSX class methods inside their enclosing class span.
+func selectTopLevelNodes(nodes []parser.ASTNode) []parser.ASTNode {
 	top := make([]parser.ASTNode, 0, len(nodes))
+	maxEnd := 0
 	for _, n := range nodes {
-		if n.Parent != "" {
+		if n.Parent != "" && n.EndLine <= maxEnd {
+			// Enclosed inside an already-kept outer node (e.g. TS class method).
 			continue
 		}
 		top = append(top, n)
+		if n.EndLine > maxEnd {
+			maxEnd = n.EndLine
+		}
 	}
+	return top
+}
+
+// splitPureHunkByAST splits a pure-add or pure-delete hunk into top-level AST node chunks in O(L + N).
+func splitPureHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, sortedNodes []parser.ASTNode, isAdd bool) []manifest.Chunk {
+	if len(sortedNodes) == 0 || len(h.Lines) == 0 {
+		return nil
+	}
+	top := selectTopLevelNodes(sortedNodes)
 	if len(top) <= 1 {
 		return nil
 	}
-	slices.SortFunc(top, func(a, b parser.ASTNode) int {
-		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(b.EndLine, a.EndLine))
-	})
 
 	lineNum := func(l diff.Line) int {
 		if isAdd {
@@ -494,107 +519,137 @@ func splitPureHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, nodes []pa
 		return l.OldLine
 	}
 
-	used := make([]bool, len(h.Lines))
-	var out []manifest.Chunk
-
-	for _, n := range top {
-		var lines []manifest.DiffLine
-		for i, l := range h.Lines {
-			if used[i] {
-				continue
-			}
-			ln := lineNum(l)
-			if ln >= n.StartLine && ln <= n.EndLine {
-				used[i] = true
-				lines = append(lines, toManifestLine(l))
-			}
-		}
-		if len(lines) == 0 {
-			continue
-		}
-		var loc manifest.ChunkLocation
-		var status manifest.MappingStatus
-		var reason string
-		var changeType string
-		if isAdd {
-			loc = manifest.ChunkLocation{
-				New: &manifest.SourceLocation{Path: cf.Path, StartLine: n.StartLine, EndLine: n.EndLine},
-			}
-			status = manifest.MappingExact
-			changeType = "added"
-		} else {
-			oldPath := cf.OldPath
-			if oldPath == "" {
-				oldPath = cf.Path
-			}
-			loc = manifest.ChunkLocation{
-				Old: &manifest.SourceLocation{Path: oldPath, StartLine: n.StartLine, EndLine: n.EndLine},
-			}
-			status = manifest.MappingUnavailable
-			reason = "deleted file has no current source location; showing old AST location"
-			changeType = "deleted"
-		}
-		astLoc := loc
-		dh := buildSubHunk(lines, isAdd)
-		out = append(out, manifest.Chunk{
-			Path:          cf.Path,
-			OldPath:       cf.OldPath,
-			Language:      lang,
-			Kind:          string(n.Kind),
-			Symbol:        n.Symbol,
-			ChangeType:    changeType,
-			MappingStatus: status,
-			MappingReason: reason,
-			Location:      loc,
-			ASTLocation:   &astLoc,
-			HunkLocations: []manifest.ChunkLocation{loc},
-			DiffHunks:     []manifest.DiffHunk{dh},
-		})
-	}
-
-	// Preserve any non-empty uncovered lines (comments, trailing directives, etc.).
+	oldPath := oldPathOf(cf)
+	buckets := make([][]manifest.DiffLine, len(top))
 	var leftover []manifest.DiffLine
-	for i, l := range h.Lines {
-		if !used[i] && l.Code != "" {
+	nodeIdx := 0
+
+	for _, l := range h.Lines {
+		ln := lineNum(l)
+		for nodeIdx < len(top) && top[nodeIdx].EndLine < ln {
+			nodeIdx++
+		}
+		if nodeIdx < len(top) && ln >= top[nodeIdx].StartLine && ln <= top[nodeIdx].EndLine {
+			buckets[nodeIdx] = append(buckets[nodeIdx], toManifestLine(l))
+		} else if l.Code != "" {
 			leftover = append(leftover, toManifestLine(l))
 		}
 	}
+
+	var out []manifest.Chunk
+	for i, lines := range buckets {
+		if len(lines) == 0 {
+			continue
+		}
+		n := top[i]
+		var loc manifest.ChunkLocation
+		var status manifest.MappingStatus
+		var reason, changeType string
+		if isAdd {
+			loc = manifest.ChunkLocation{New: &manifest.SourceLocation{Path: cf.Path, StartLine: n.StartLine, EndLine: n.EndLine}}
+			status, changeType = manifest.MappingExact, "added"
+		} else {
+			loc = manifest.ChunkLocation{Old: &manifest.SourceLocation{Path: oldPath, StartLine: n.StartLine, EndLine: n.EndLine}}
+			status, changeType = manifest.MappingUnavailable, "deleted"
+			reason = "deleted file has no current source location; showing old AST location"
+		}
+		astLoc := loc
+		out = append(out, manifest.Chunk{
+			Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+			Kind: string(n.Kind), Symbol: n.Symbol, ChangeType: changeType,
+			MappingStatus: status, MappingReason: reason,
+			Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{loc},
+			DiffHunks: []manifest.DiffHunk{buildSubHunk(lines, isAdd)},
+		})
+	}
+
 	if len(leftover) > 0 {
 		dh := buildSubHunk(leftover, isAdd)
 		var loc manifest.ChunkLocation
 		var status manifest.MappingStatus
 		var changeType string
 		if isAdd {
-			loc = manifest.ChunkLocation{
-				New: &manifest.SourceLocation{Path: cf.Path, StartLine: dh.NewStart, EndLine: dh.NewStart + dh.NewCount - 1},
-			}
-			status = manifest.MappingFallback
-			changeType = "added"
+			loc = manifest.ChunkLocation{New: &manifest.SourceLocation{Path: cf.Path, StartLine: dh.NewStart, EndLine: dh.NewStart + dh.NewCount - 1}}
+			status, changeType = manifest.MappingFallback, "added"
 		} else {
-			oldPath := cf.OldPath
-			if oldPath == "" {
-				oldPath = cf.Path
-			}
-			loc = manifest.ChunkLocation{
-				Old: &manifest.SourceLocation{Path: oldPath, StartLine: dh.OldStart, EndLine: dh.OldStart + dh.OldCount - 1},
-			}
-			status = manifest.MappingUnavailable
-			changeType = "deleted"
+			loc = manifest.ChunkLocation{Old: &manifest.SourceLocation{Path: oldPath, StartLine: dh.OldStart, EndLine: dh.OldStart + dh.OldCount - 1}}
+			status, changeType = manifest.MappingUnavailable, "deleted"
 		}
 		out = append(out, manifest.Chunk{
-			Path:          cf.Path,
-			OldPath:       cf.OldPath,
-			Language:      lang,
-			Kind:          string(parser.KindModule),
-			ChangeType:    changeType,
-			MappingStatus: status,
-			MappingReason: "lines outside top-level AST nodes",
-			Location:      loc,
-			HunkLocations: []manifest.ChunkLocation{loc},
-			DiffHunks:     []manifest.DiffHunk{dh},
+			Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+			Kind: string(parser.KindModule), ChangeType: changeType,
+			MappingStatus: status, MappingReason: "lines outside top-level AST nodes",
+			Location: loc, HunkLocations: []manifest.ChunkLocation{loc},
+			DiffHunks: []manifest.DiffHunk{dh},
 		})
 	}
+	return out
+}
 
+// splitDeletionHunkByAST splits a multi-node removal hunk (with context lines) across old AST nodes.
+func splitDeletionHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, oldNodes []parser.ASTNode, newIdx, oldIdx nodeIndex) []manifest.Chunk {
+	if len(oldNodes) <= 1 || len(h.Lines) == 0 {
+		return nil
+	}
+	owner := make([]int, len(h.Lines))
+	for i := range owner {
+		owner[i] = -1
+	}
+	for i, l := range h.Lines {
+		if l.OldLine <= 0 {
+			continue
+		}
+		if n := oldIdx.matchNode(l.OldLine, l.OldLine); n != nil {
+			for slot, on := range oldNodes {
+				if on.Kind == n.Kind && on.Symbol == n.Symbol && on.StartLine == n.StartLine {
+					owner[i] = slot
+					break
+				}
+			}
+		}
+	}
+	propagateOwners(owner, h.Lines)
+
+	oldPath := oldPathOf(cf)
+	buckets := make([][]manifest.DiffLine, len(oldNodes))
+	hasChange := make([]bool, len(oldNodes))
+	var leftover []manifest.DiffLine
+	for i, l := range h.Lines {
+		slot := owner[i]
+		if slot >= 0 {
+			buckets[slot] = append(buckets[slot], toManifestLine(l))
+			if l.Type != diff.LineContext {
+				hasChange[slot] = true
+			}
+		} else if l.Type != diff.LineContext && !stringsTrimEmpty(l.Code) {
+			leftover = append(leftover, toManifestLine(l))
+		}
+	}
+
+	var out []manifest.Chunk
+	for slot, lines := range buckets {
+		if !hasChange[slot] || len(lines) == 0 {
+			continue
+		}
+		oldNode := oldNodes[slot]
+		loc := manifest.ChunkLocation{Old: &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine}}
+		status, changeType, reason := manifest.MappingUnavailable, "deleted", "removed AST node has no current source location"
+		if newNode := newIdx.findSameSymbol(oldNode.Kind, oldNode.Symbol); newNode != nil {
+			loc.New = &manifest.SourceLocation{Path: cf.Path, StartLine: newNode.StartLine, EndLine: newNode.EndLine}
+			status, changeType, reason = manifest.MappingExact, "modified", ""
+		}
+		astLoc := loc
+		out = append(out, manifest.Chunk{
+			Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+			Kind: string(oldNode.Kind), Symbol: oldNode.Symbol, ChangeType: changeType,
+			MappingStatus: status, MappingReason: reason,
+			Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{loc},
+			DiffHunks: []manifest.DiffHunk{buildMixedSubHunk(lines)},
+		})
+	}
+	if len(leftover) > 0 {
+		out = append(out, leftoverFallbackChunk(cf, lang, oldPath, leftover))
+	}
 	return out
 }
 
@@ -603,25 +658,13 @@ func buildSubHunk(lines []manifest.DiffLine, isAdd bool) manifest.DiffHunk {
 		return manifest.DiffHunk{}
 	}
 	if isAdd {
-		start := lines[0].NewLine
-		end := lines[len(lines)-1].NewLine
+		start, end := lines[0].NewLine, lines[len(lines)-1].NewLine
 		count := max(end-start+1, len(lines))
-		return manifest.DiffHunk{
-			Header:   fmt.Sprintf("@@ -0,0 +%d,%d @@", start, count),
-			NewStart: start,
-			NewCount: count,
-			Lines:    lines,
-		}
+		return manifest.DiffHunk{Header: fmt.Sprintf("@@ -0,0 +%d,%d @@", start, count), NewStart: start, NewCount: count, Lines: lines}
 	}
-	start := lines[0].OldLine
-	end := lines[len(lines)-1].OldLine
+	start, end := lines[0].OldLine, lines[len(lines)-1].OldLine
 	count := max(end-start+1, len(lines))
-	return manifest.DiffHunk{
-		Header:   fmt.Sprintf("@@ -%d,%d +0,0 @@", start, count),
-		OldStart: start,
-		OldCount: count,
-		Lines:    lines,
-	}
+	return manifest.DiffHunk{Header: fmt.Sprintf("@@ -%d,%d +0,0 @@", start, count), OldStart: start, OldCount: count, Lines: lines}
 }
 
 func changedLineRange(h diff.Hunk, newSide bool) (start, end int, ok bool) {
@@ -651,54 +694,32 @@ func changedLineRange(h diff.Hunk, newSide bool) (start, end int, ok bool) {
 	return start, end, ok
 }
 
-// matchNode returns the innermost AST node overlapping [start, end], preferring methods over classes.
-func matchNode(nodes []parser.ASTNode, start, end int) *parser.ASTNode {
-	var best *parser.ASTNode
-	bestSpan := 0
-	for i := range nodes {
-		n := &nodes[i]
-		if n.EndLine < start || n.StartLine > end {
-			continue
-		}
-		span := n.EndLine - n.StartLine
-		if best == nil {
-			best = n
-			bestSpan = span
-			continue
-		}
-		if n.Kind == parser.KindMethod && best.Kind == parser.KindClass {
-			best = n
-			bestSpan = span
-			continue
-		}
-		if n.Kind == parser.KindClass && best.Kind == parser.KindMethod {
-			continue
-		}
-		if span < bestSpan {
-			best = n
-			bestSpan = span
-		}
-	}
-	return best
-}
-
-// touchedNodes returns the distinct innermost AST nodes touched by added lines in h,
-// sorted by StartLine.
-func touchedNodes(nodes []parser.ASTNode, h diff.Hunk) []parser.ASTNode {
-	if len(nodes) == 0 {
+func touchedNodes(idx nodeIndex, h diff.Hunk, want diff.LineType) []parser.ASTNode {
+	if len(idx.nodes) == 0 {
 		return nil
 	}
-	seen := map[string]parser.ASTNode{}
+	type nodeKey struct {
+		kind  parser.NodeKind
+		sym   string
+		start int
+	}
+	seen := map[nodeKey]parser.ASTNode{}
 	for _, l := range h.Lines {
-		if l.Type != diff.LineAdded || l.NewLine <= 0 {
+		if l.Type != want {
 			continue
 		}
-		n := matchNode(nodes, l.NewLine, l.NewLine)
+		ln := l.OldLine
+		if want == diff.LineAdded {
+			ln = l.NewLine
+		}
+		if ln <= 0 {
+			continue
+		}
+		n := idx.matchNode(ln, ln)
 		if n == nil {
 			continue
 		}
-		key := fmt.Sprintf("%s|%s|%d", n.Kind, n.Symbol, n.StartLine)
-		seen[key] = *n
+		seen[nodeKey{n.Kind, n.Symbol, n.StartLine}] = *n
 	}
 	if len(seen) == 0 {
 		return nil
@@ -713,26 +734,25 @@ func touchedNodes(nodes []parser.ASTNode, h diff.Hunk) []parser.ASTNode {
 	return out
 }
 
-// deletedOldNodesInHunk returns old AST nodes touched by removed lines in h
-// that no longer exist with the same (Kind, Symbol) in newAST.
-func deletedOldNodesInHunk(oldAST, newAST parser.ParseResult, h diff.Hunk) []parser.ASTNode {
-	if oldAST.HasError || len(oldAST.Nodes) == 0 {
+func deletedOldNodesInHunk(oldIdx, newIdx nodeIndex, h diff.Hunk) []parser.ASTNode {
+	if oldIdx.hasError || len(oldIdx.nodes) == 0 {
 		return nil
 	}
-	seen := map[string]parser.ASTNode{}
+	type nodeKey struct {
+		kind  parser.NodeKind
+		sym   string
+		start int
+	}
+	seen := map[nodeKey]parser.ASTNode{}
 	for _, l := range h.Lines {
 		if l.Type != diff.LineRemoved || l.OldLine <= 0 {
 			continue
 		}
-		oldNode := matchNode(oldAST.Nodes, l.OldLine, l.OldLine)
-		if oldNode == nil {
+		oldNode := oldIdx.matchNode(l.OldLine, l.OldLine)
+		if oldNode == nil || newIdx.findSameSymbol(oldNode.Kind, oldNode.Symbol) != nil {
 			continue
 		}
-		if findSameSymbol(newAST.Nodes, oldNode.Kind, oldNode.Symbol) != nil {
-			continue
-		}
-		key := fmt.Sprintf("%s|%s|%d", oldNode.Kind, oldNode.Symbol, oldNode.StartLine)
-		seen[key] = *oldNode
+		seen[nodeKey{oldNode.Kind, oldNode.Symbol, oldNode.StartLine}] = *oldNode
 	}
 	if len(seen) == 0 {
 		return nil
@@ -747,225 +767,184 @@ func deletedOldNodesInHunk(oldAST, newAST parser.ParseResult, h diff.Hunk) []par
 	return out
 }
 
-// splitMixedHunkByAST splits a multi-node unified diff hunk into per-node chunks
-// (covering both current newNodes and removed deletedNodes) while retaining
-// neighboring context lines and absorbing blank separator lines cleanly.
-func splitMixedHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, newNodes, deletedNodes []parser.ASTNode, oldAST parser.ParseResult) []manifest.Chunk {
+// propagateOwners assigns unowned removed and blank-changed lines to their nearest neighbor in O(L).
+func propagateOwners(owner []int, lines []diff.Line) {
+	n := len(lines)
+	nextOwner := make([]int, n)
+	cur := -1
+	for i := n - 1; i >= 0; i-- {
+		if owner[i] != -1 {
+			cur = owner[i]
+		} else if lines[i].Type == diff.LineContext && stringsTrimEmpty(lines[i].Code) {
+			cur = -1
+		}
+		nextOwner[i] = cur
+	}
+	prevOwner := -1
+	for i := range n {
+		if owner[i] != -1 {
+			prevOwner = owner[i]
+			continue
+		}
+		if lines[i].Type == diff.LineRemoved {
+			if nextOwner[i] != -1 {
+				owner[i] = nextOwner[i]
+			} else if prevOwner != -1 {
+				owner[i] = prevOwner
+			}
+		} else if lines[i].Type != diff.LineContext && stringsTrimEmpty(lines[i].Code) {
+			if prevOwner != -1 {
+				owner[i] = prevOwner
+			} else if nextOwner[i] != -1 {
+				owner[i] = nextOwner[i]
+			}
+		}
+	}
+}
+
+// splitMixedHunkByAST splits a multi-node unified diff hunk in O(L + N + S).
+func splitMixedHunkByAST(cf git.ChangedFile, lang string, h diff.Hunk, newNodes, deletedNodes []parser.ASTNode, oldIdx nodeIndex) []manifest.Chunk {
 	totalSlots := len(newNodes) + len(deletedNodes)
 	if totalSlots == 0 || (len(newNodes) <= 1 && len(deletedNodes) == 0) || len(h.Lines) == 0 {
 		return nil
 	}
 
-	// Unified slot indices:
-	//   0 .. len(newNodes)-1              -> newNodes (exact, current)
-	//   len(newNodes) .. totalSlots-1     -> deletedNodes (unavailable, old)
 	owner := make([]int, len(h.Lines))
 	for i := range owner {
 		owner[i] = -1
 	}
 
-	findNewIdx := func(lineNum int) int {
-		for idx, n := range newNodes {
-			if lineNum >= n.StartLine && lineNum <= n.EndLine {
-				return idx
-			}
-		}
-		return -1
+	type nodeKey struct {
+		kind  parser.NodeKind
+		sym   string
+		start int
 	}
-	findDeletedIdx := func(kind parser.NodeKind, symbol string, startLine int) int {
-		for idx, n := range deletedNodes {
-			if n.Kind == kind && n.Symbol == symbol && n.StartLine == startLine {
-				return len(newNodes) + idx
-			}
-		}
-		return -1
+	deletedSlot := make(map[nodeKey]int, len(deletedNodes))
+	for idx, n := range deletedNodes {
+		deletedSlot[nodeKey{n.Kind, n.Symbol, n.StartLine}] = len(newNodes) + idx
 	}
-	findNewIdxBySymbol := func(kind parser.NodeKind, symbol string) int {
-		if symbol == "" {
-			return -1
+	newSymSlot := make(map[symbolKey]int, len(newNodes))
+	for idx, n := range newNodes {
+		if n.Symbol != "" {
+			newSymSlot[symbolKey{n.Kind, n.Symbol}] = idx
 		}
-		for idx, n := range newNodes {
-			if n.Kind == kind && n.Symbol == symbol {
-				return idx
-			}
-		}
-		return -1
 	}
 
-	// Pass 1: assign lines with NewLine to newNodes.
+	// Pass 1: assign lines with NewLine to newNodes using a linear cursor.
+	cursor := 0
 	for i, l := range h.Lines {
-		if l.NewLine > 0 {
-			owner[i] = findNewIdx(l.NewLine)
+		if l.NewLine <= 0 {
+			continue
+		}
+		for cursor < len(newNodes) && newNodes[cursor].EndLine < l.NewLine {
+			cursor++
+		}
+		if cursor < len(newNodes) && l.NewLine >= newNodes[cursor].StartLine && l.NewLine <= newNodes[cursor].EndLine {
+			owner[i] = cursor
+			continue
+		}
+		// Fallback for nested/overlapping node ranges.
+		for idx, n := range newNodes {
+			if l.NewLine >= n.StartLine && l.NewLine <= n.EndLine {
+				owner[i] = idx
+				break
+			}
 		}
 	}
 
 	// Pass 2: assign removed lines to deletedNodes (or matching symbol in newNodes).
-	if !oldAST.HasError && len(oldAST.Nodes) > 0 {
+	if !oldIdx.hasError && len(oldIdx.nodes) > 0 {
 		for i, l := range h.Lines {
 			if l.Type != diff.LineRemoved || owner[i] != -1 || l.OldLine <= 0 {
 				continue
 			}
-			oldNode := matchNode(oldAST.Nodes, l.OldLine, l.OldLine)
+			oldNode := oldIdx.matchNode(l.OldLine, l.OldLine)
 			if oldNode == nil {
 				continue
 			}
-			if slot := findDeletedIdx(oldNode.Kind, oldNode.Symbol, oldNode.StartLine); slot >= 0 {
+			if slot, ok := deletedSlot[nodeKey{oldNode.Kind, oldNode.Symbol, oldNode.StartLine}]; ok {
 				owner[i] = slot
-				continue
-			}
-			if slot := findNewIdxBySymbol(oldNode.Kind, oldNode.Symbol); slot >= 0 {
+			} else if slot, ok := newSymSlot[symbolKey{oldNode.Kind, oldNode.Symbol}]; ok {
 				owner[i] = slot
 			}
 		}
 	}
 
-	// Pass 3: propagate owner to remaining removed lines from nearest assigned neighbor.
+	// Pass 3 & 4: O(L) owner propagation for unassigned removed and blank changed lines.
+	propagateOwners(owner, h.Lines)
+
+	// Single-pass bucketing.
+	buckets := make([][]manifest.DiffLine, totalSlots)
+	hasChange := make([]bool, totalSlots)
+	var leftover []manifest.DiffLine
 	for i, l := range h.Lines {
-		if l.Type != diff.LineRemoved || owner[i] != -1 {
-			continue
-		}
-		for j := i + 1; j < len(h.Lines); j++ {
-			if owner[j] != -1 {
-				owner[i] = owner[j]
-				break
-			}
-			if h.Lines[j].Type == diff.LineContext && stringsTrimEmpty(h.Lines[j].Code) {
-				break
-			}
-		}
-		if owner[i] == -1 {
-			for j := i - 1; j >= 0; j-- {
-				if owner[j] != -1 {
-					owner[i] = owner[j]
-					break
-				}
-			}
-		}
-	}
-
-	// Pass 4: absorb unassigned blank changed lines into nearest preceding/following slot
-	// so blank separator lines don't create noisy empty fallback chunks (zero lines dropped).
-	for i, l := range h.Lines {
-		if owner[i] != -1 || l.Type == diff.LineContext || !stringsTrimEmpty(l.Code) {
-			continue
-		}
-		for j := i - 1; j >= 0; j-- {
-			if owner[j] != -1 {
-				owner[i] = owner[j]
-				break
-			}
-		}
-		if owner[i] == -1 {
-			for j := i + 1; j < len(h.Lines); j++ {
-				if owner[j] != -1 {
-					owner[i] = owner[j]
-					break
-				}
-			}
-		}
-	}
-
-	oldPath := cf.OldPath
-	if oldPath == "" {
-		oldPath = cf.Path
-	}
-
-	var out []manifest.Chunk
-	for slot := range totalSlots {
-		var lines []manifest.DiffLine
-		hasChange := false
-		for i, l := range h.Lines {
-			if owner[i] != slot {
-				continue
-			}
+		slot := owner[i]
+		if slot >= 0 {
+			buckets[slot] = append(buckets[slot], toManifestLine(l))
 			if l.Type != diff.LineContext {
-				hasChange = true
+				hasChange[slot] = true
 			}
-			lines = append(lines, toManifestLine(l))
+		} else if l.Type != diff.LineContext {
+			leftover = append(leftover, toManifestLine(l))
 		}
-		if !hasChange || len(lines) == 0 {
+	}
+
+	oldPath := oldPathOf(cf)
+	out := make([]manifest.Chunk, 0, totalSlots)
+	for slot, lines := range buckets {
+		if !hasChange[slot] || len(lines) == 0 {
 			continue
 		}
 		dh := buildMixedSubHunk(lines)
-
 		if slot < len(newNodes) {
 			n := newNodes[slot]
-			loc := manifest.ChunkLocation{
-				New: &manifest.SourceLocation{Path: cf.Path, StartLine: n.StartLine, EndLine: n.EndLine},
-			}
-			if len(oldAST.Nodes) > 0 && !oldAST.HasError {
-				if oldNode := findSameSymbol(oldAST.Nodes, n.Kind, n.Symbol); oldNode != nil {
+			loc := manifest.ChunkLocation{New: &manifest.SourceLocation{Path: cf.Path, StartLine: n.StartLine, EndLine: n.EndLine}}
+			if len(oldIdx.nodes) > 0 && !oldIdx.hasError {
+				if oldNode := oldIdx.findSameSymbol(n.Kind, n.Symbol); oldNode != nil {
 					loc.Old = &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine}
 				}
 			}
 			astLoc := loc
 			out = append(out, manifest.Chunk{
-				Path:          cf.Path,
-				OldPath:       cf.OldPath,
-				Language:      lang,
-				Kind:          string(n.Kind),
-				Symbol:        n.Symbol,
-				ChangeType:    cf.ChangeType,
+				Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+				Kind: string(n.Kind), Symbol: n.Symbol, ChangeType: cf.ChangeType,
 				MappingStatus: manifest.MappingExact,
-				Location:      loc,
-				ASTLocation:   &astLoc,
-				HunkLocations: []manifest.ChunkLocation{loc},
-				DiffHunks:     []manifest.DiffHunk{dh},
+				Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{loc}, DiffHunks: []manifest.DiffHunk{dh},
 			})
 		} else {
 			oldNode := deletedNodes[slot-len(newNodes)]
-			loc := manifest.ChunkLocation{
-				Old: &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine},
-			}
+			loc := manifest.ChunkLocation{Old: &manifest.SourceLocation{Path: oldPath, StartLine: oldNode.StartLine, EndLine: oldNode.EndLine}}
 			astLoc := loc
 			out = append(out, manifest.Chunk{
-				Path:          cf.Path,
-				OldPath:       cf.OldPath,
-				Language:      lang,
-				Kind:          string(oldNode.Kind),
-				Symbol:        oldNode.Symbol,
-				ChangeType:    "deleted",
-				MappingStatus: manifest.MappingUnavailable,
-				MappingReason: "removed AST node has no current source location",
-				Location:      loc,
-				ASTLocation:   &astLoc,
-				HunkLocations: []manifest.ChunkLocation{loc},
-				DiffHunks:     []manifest.DiffHunk{dh},
+				Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+				Kind: string(oldNode.Kind), Symbol: oldNode.Symbol, ChangeType: "deleted",
+				MappingStatus: manifest.MappingUnavailable, MappingReason: "removed AST node has no current source location",
+				Location: loc, ASTLocation: &astLoc, HunkLocations: []manifest.ChunkLocation{loc}, DiffHunks: []manifest.DiffHunk{dh},
 			})
 		}
 	}
 
-	// Preserve any non-empty changed lines that didn't map to any slot.
-	var leftover []manifest.DiffLine
-	for i, l := range h.Lines {
-		if owner[i] == -1 && l.Type != diff.LineContext {
-			leftover = append(leftover, toManifestLine(l))
-		}
-	}
 	if len(leftover) > 0 {
-		dh := buildMixedSubHunk(leftover)
-		loc := manifest.ChunkLocation{}
-		if dh.OldStart > 0 && dh.OldCount > 0 {
-			loc.Old = &manifest.SourceLocation{Path: oldPath, StartLine: dh.OldStart, EndLine: dh.OldStart + dh.OldCount - 1}
-		}
-		if dh.NewStart > 0 && dh.NewCount > 0 {
-			loc.New = &manifest.SourceLocation{Path: cf.Path, StartLine: dh.NewStart, EndLine: dh.NewStart + dh.NewCount - 1}
-		}
-		out = append(out, manifest.Chunk{
-			Path:          cf.Path,
-			OldPath:       cf.OldPath,
-			Language:      lang,
-			Kind:          string(parser.KindHunk),
-			ChangeType:    cf.ChangeType,
-			MappingStatus: manifest.MappingFallback,
-			MappingReason: "changed lines outside matched AST nodes",
-			Location:      loc,
-			HunkLocations: []manifest.ChunkLocation{loc},
-			DiffHunks:     []manifest.DiffHunk{dh},
-		})
+		out = append(out, leftoverFallbackChunk(cf, lang, oldPath, leftover))
 	}
-
 	return out
+}
+
+func leftoverFallbackChunk(cf git.ChangedFile, lang, oldPath string, leftover []manifest.DiffLine) manifest.Chunk {
+	dh := buildMixedSubHunk(leftover)
+	var loc manifest.ChunkLocation
+	if dh.OldStart > 0 && dh.OldCount > 0 {
+		loc.Old = &manifest.SourceLocation{Path: oldPath, StartLine: dh.OldStart, EndLine: dh.OldStart + dh.OldCount - 1}
+	}
+	if dh.NewStart > 0 && dh.NewCount > 0 {
+		loc.New = &manifest.SourceLocation{Path: cf.Path, StartLine: dh.NewStart, EndLine: dh.NewStart + dh.NewCount - 1}
+	}
+	return manifest.Chunk{
+		Path: cf.Path, OldPath: cf.OldPath, Language: lang,
+		Kind: string(parser.KindHunk), ChangeType: cf.ChangeType,
+		MappingStatus: manifest.MappingFallback, MappingReason: "changed lines outside matched AST nodes",
+		Location: loc, HunkLocations: []manifest.ChunkLocation{loc}, DiffHunks: []manifest.DiffHunk{dh},
+	}
 }
 
 func buildMixedSubHunk(lines []manifest.DiffLine) manifest.DiffHunk {
@@ -996,17 +975,13 @@ func buildMixedSubHunk(lines []manifest.DiffLine) manifest.DiffHunk {
 		newCount = newMax - newMin + 1
 	}
 	return manifest.DiffHunk{
-		Header:   fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldMin, oldCount, newMin, newCount),
-		OldStart: oldMin,
-		OldCount: oldCount,
-		NewStart: newMin,
-		NewCount: newCount,
-		Lines:    lines,
+		Header: fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldMin, oldCount, newMin, newCount),
+		OldStart: oldMin, OldCount: oldCount, NewStart: newMin, NewCount: newCount, Lines: lines,
 	}
 }
 
 func stringsTrimEmpty(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] != ' ' && s[i] != '\t' && s[i] != '\r' {
 			return false
 		}
@@ -1014,37 +989,13 @@ func stringsTrimEmpty(s string) bool {
 	return true
 }
 
-func findSameSymbol(nodes []parser.ASTNode, kind parser.NodeKind, symbol string) *parser.ASTNode {
-	if symbol == "" {
-		return nil
-	}
-	for i := range nodes {
-		if nodes[i].Kind == kind && nodes[i].Symbol == symbol {
-			return &nodes[i]
-		}
-	}
-	return nil
-}
-
 func hunkChunkLocation(cf git.ChangedFile, h diff.Hunk) manifest.ChunkLocation {
 	var loc manifest.ChunkLocation
 	if h.OldStart > 0 && h.OldCount > 0 {
-		oldPath := cf.OldPath
-		if oldPath == "" {
-			oldPath = cf.Path
-		}
-		loc.Old = &manifest.SourceLocation{
-			Path:      oldPath,
-			StartLine: h.OldStart,
-			EndLine:   h.OldStart + h.OldCount - 1,
-		}
+		loc.Old = &manifest.SourceLocation{Path: oldPathOf(cf), StartLine: h.OldStart, EndLine: h.OldStart + h.OldCount - 1}
 	}
 	if cf.ChangeType != "deleted" && h.NewStart > 0 && h.NewCount > 0 {
-		loc.New = &manifest.SourceLocation{
-			Path:      cf.Path,
-			StartLine: h.NewStart,
-			EndLine:   h.NewStart + h.NewCount - 1,
-		}
+		loc.New = &manifest.SourceLocation{Path: cf.Path, StartLine: h.NewStart, EndLine: h.NewStart + h.NewCount - 1}
 	}
 	return loc
 }
@@ -1052,11 +1003,7 @@ func hunkChunkLocation(cf git.ChangedFile, h diff.Hunk) manifest.ChunkLocation {
 func fileFallbackLocation(cf git.ChangedFile) manifest.ChunkLocation {
 	var loc manifest.ChunkLocation
 	if cf.ChangeType != "added" && (cf.OldPath != "" || cf.Path != "") {
-		oldPath := cf.OldPath
-		if oldPath == "" {
-			oldPath = cf.Path
-		}
-		loc.Old = &manifest.SourceLocation{Path: oldPath, StartLine: 1, EndLine: 1}
+		loc.Old = &manifest.SourceLocation{Path: oldPathOf(cf), StartLine: 1, EndLine: 1}
 	}
 	if cf.ChangeType != "deleted" {
 		loc.New = &manifest.SourceLocation{Path: cf.Path, StartLine: 1, EndLine: 1}
@@ -1071,12 +1018,8 @@ func widenChunkLocation(a, b manifest.ChunkLocation) manifest.ChunkLocation {
 			cp := *b.Old
 			out.Old = &cp
 		} else {
-			if b.Old.StartLine < out.Old.StartLine {
-				out.Old.StartLine = b.Old.StartLine
-			}
-			if b.Old.EndLine > out.Old.EndLine {
-				out.Old.EndLine = b.Old.EndLine
-			}
+			out.Old.StartLine = min(out.Old.StartLine, b.Old.StartLine)
+			out.Old.EndLine = max(out.Old.EndLine, b.Old.EndLine)
 		}
 	}
 	if b.New != nil {
@@ -1084,39 +1027,26 @@ func widenChunkLocation(a, b manifest.ChunkLocation) manifest.ChunkLocation {
 			cp := *b.New
 			out.New = &cp
 		} else {
-			if b.New.StartLine < out.New.StartLine {
-				out.New.StartLine = b.New.StartLine
-			}
-			if b.New.EndLine > out.New.EndLine {
-				out.New.EndLine = b.New.EndLine
-			}
+			out.New.StartLine = min(out.New.StartLine, b.New.StartLine)
+			out.New.EndLine = max(out.New.EndLine, b.New.EndLine)
 		}
 	}
 	return out
 }
 
 func toManifestHunk(h diff.Hunk) manifest.DiffHunk {
-	lines := make([]manifest.DiffLine, 0, len(h.Lines))
-	for _, l := range h.Lines {
-		lines = append(lines, toManifestLine(l))
+	lines := make([]manifest.DiffLine, len(h.Lines))
+	for i, l := range h.Lines {
+		lines[i] = toManifestLine(l)
 	}
 	return manifest.DiffHunk{
-		Header:   h.Header,
-		OldStart: h.OldStart,
-		OldCount: h.OldCount,
-		NewStart: h.NewStart,
-		NewCount: h.NewCount,
-		Lines:    lines,
+		Header: h.Header, OldStart: h.OldStart, OldCount: h.OldCount,
+		NewStart: h.NewStart, NewCount: h.NewCount, Lines: lines,
 	}
 }
 
 func toManifestLine(l diff.Line) manifest.DiffLine {
-	return manifest.DiffLine{
-		Type:    string(l.Type),
-		OldLine: l.OldLine,
-		NewLine: l.NewLine,
-		Code:    l.Code,
-	}
+	return manifest.DiffLine{Type: string(l.Type), OldLine: l.OldLine, NewLine: l.NewLine, Code: l.Code}
 }
 
 func chunkStartLine(c manifest.Chunk) int {
@@ -1127,8 +1057,4 @@ func chunkStartLine(c manifest.Chunk) int {
 		return c.Location.Old.StartLine
 	}
 	return 0
-}
-
-func chunkSortLine(c manifest.Chunk) int {
-	return chunkStartLine(c)
 }

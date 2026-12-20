@@ -16,12 +16,17 @@ type Links struct {
 }
 
 // BuildLinks constructs vscode:// and cursor:// deep links for a chunk.
-// Returns nil when the chunk has no current source location (e.g. deleted/unavailable/stale).
+// Returns nil when the chunk has no current source location (e.g. deleted/unavailable/stale)
+// or when the path fails relative artifact path safety checks.
 func BuildLinks(repoRoot string, c manifest.Chunk) *Links {
 	if c.MappingStatus == manifest.MappingUnavailable || c.Location.New == nil {
 		return nil
 	}
-	abs := filepath.Join(repoRoot, filepath.FromSlash(c.Location.New.Path))
+	rel, err := manifest.ValidateArtifactRelPath(c.Location.New.Path)
+	if err != nil {
+		return nil
+	}
+	abs := filepath.Join(repoRoot, filepath.FromSlash(rel))
 	line := max(c.Location.New.StartLine, 1)
 	encoded := encodeFilePath(abs)
 	return &Links{

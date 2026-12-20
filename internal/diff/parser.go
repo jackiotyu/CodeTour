@@ -55,6 +55,7 @@ func Parse(raw string) ([]FileDiff, error) {
 	var cur *FileDiff
 	var curHunk *Hunk
 	var oldLine, newLine int
+	var oldSeen, newSeen int
 	inHeader := false
 
 	flushHunk := func() {
@@ -113,7 +114,7 @@ func Parse(raw string) ([]FileDiff, error) {
 				inHeader = false
 				continue
 			case strings.HasPrefix(line, "--- "):
-				p := parseMarkerPath(strings.TrimPrefix(line, "--- "))
+				p := parseMarkerPath(strings.TrimPrefix(line, "--- "), "a/")
 				if p == "/dev/null" {
 					cur.ChangeType = "added"
 					cur.OldPath = ""
@@ -122,7 +123,7 @@ func Parse(raw string) ([]FileDiff, error) {
 				}
 				continue
 			case strings.HasPrefix(line, "+++ "):
-				p := parseMarkerPath(strings.TrimPrefix(line, "+++ "))
+				p := parseMarkerPath(strings.TrimPrefix(line, "+++ "), "b/")
 				if p == "/dev/null" {
 					cur.ChangeType = "deleted"
 					cur.NewPath = ""
@@ -146,8 +147,8 @@ func Parse(raw string) ([]FileDiff, error) {
 				return nil, fmt.Errorf("parse hunk header %q: %w", line, err)
 			}
 			curHunk = &h
-			oldLine = h.OldStart
-			newLine = h.NewStart
+			oldLine, newLine = h.OldStart, h.NewStart
+			oldSeen, newSeen = 0, 0
 			continue
 		}
 
@@ -159,7 +160,17 @@ func Parse(raw string) ([]FileDiff, error) {
 			continue
 		}
 		if line == "" {
-			// Trailing newline after split or blank line without prefix.
+			if oldSeen < curHunk.OldCount && newSeen < curHunk.NewCount {
+				curHunk.Lines = append(curHunk.Lines, Line{
+					Type:    LineContext,
+					OldLine: oldLine,
+					NewLine: newLine,
+				})
+				oldLine++
+				newLine++
+				oldSeen++
+				newSeen++
+			}
 			continue
 		}
 
@@ -173,6 +184,8 @@ func Parse(raw string) ([]FileDiff, error) {
 			})
 			oldLine++
 			newLine++
+			oldSeen++
+			newSeen++
 		case '+':
 			curHunk.Lines = append(curHunk.Lines, Line{
 				Type:    LineAdded,
@@ -180,6 +193,7 @@ func Parse(raw string) ([]FileDiff, error) {
 				Code:    line[1:],
 			})
 			newLine++
+			newSeen++
 		case '-':
 			curHunk.Lines = append(curHunk.Lines, Line{
 				Type:    LineRemoved,
@@ -187,6 +201,7 @@ func Parse(raw string) ([]FileDiff, error) {
 				Code:    line[1:],
 			})
 			oldLine++
+			oldSeen++
 		}
 	}
 
@@ -196,6 +211,14 @@ func Parse(raw string) ([]FileDiff, error) {
 
 func parseDiffGitHeader(line string) (string, string) {
 	rest := strings.TrimPrefix(line, "diff --git ")
+	// Unquoted symmetric case: "a/<P> b/<P>" handles spaces and embedded " b/" unambiguously.
+	if strings.HasPrefix(rest, "a/") && len(rest) >= 5 && (len(rest)-3)%2 == 0 {
+		half := (len(rest) - 3) / 2
+		left, sep, right := rest[2:2+half], rest[2+half:2+half+3], rest[2+half+3:]
+		if sep == " b/" && left == right {
+			return left, right
+		}
+	}
 	first, after, ok := readDiffToken(rest)
 	if !ok {
 		return "", ""
@@ -243,7 +266,7 @@ func readDiffToken(s string) (token, rest string, ok bool) {
 	return s, "", true
 }
 
-func parseMarkerPath(raw string) string {
+func parseMarkerPath(raw, prefix string) string {
 	// Git may append a trailing tab on some diffs.
 	if idx := strings.IndexByte(raw, '\t'); idx >= 0 {
 		raw = raw[:idx]
@@ -252,10 +275,7 @@ func parseMarkerPath(raw string) string {
 	if raw == "/dev/null" {
 		return raw
 	}
-	p := unquotePath(raw)
-	p = stripPrefixAB(p, "a/")
-	p = stripPrefixAB(p, "b/")
-	return p
+	return stripPrefixAB(unquotePath(raw), prefix)
 }
 
 func stripPrefixAB(p, prefix string) string {

@@ -31,7 +31,7 @@ func BuildSnapshot(res *git.Result) Snapshot {
 	}
 }
 
-// CheckFreshness verifies whether HEAD and every snapshotted file still match the repo.
+// CheckFreshness verifies whether HEAD, base ref (if any), and every snapshotted file still match the repo.
 func CheckFreshness(snap Snapshot) FreshnessReport {
 	report := FreshnessReport{
 		CheckedAt: time.Now().UTC().Format(time.RFC3339),
@@ -44,15 +44,31 @@ func CheckFreshness(snap Snapshot) FreshnessReport {
 			fmt.Sprintf("HEAD commit changed from %q to %q", shortSHA(snap.HeadCommit), shortSHA(curHead)))
 	}
 
-	scope := git.Scope(snap.Scope)
-	for _, fp := range snap.Files {
-		cur, err := git.FingerprintFile(snap.RepoRoot, scope, fp.Path)
+	if snap.Scope == string(git.ScopeBase) && snap.BaseRef != "" {
+		curBase, err := git.ResolveRef(snap.RepoRoot, snap.BaseRef)
 		if err != nil {
 			report.IsStale = true
+			report.Reasons = append(report.Reasons, fmt.Sprintf("base ref %q could not be resolved: %v", snap.BaseRef, err))
+		} else if curBase != snap.BaseCommit {
+			report.IsStale = true
+			report.Reasons = append(report.Reasons,
+				fmt.Sprintf("base ref %q moved from %q to %q", snap.BaseRef, shortSHA(snap.BaseCommit), shortSHA(curBase)))
+		}
+	}
+
+	relPaths := make([]string, len(snap.Files))
+	for i, fp := range snap.Files {
+		relPaths[i] = fp.Path
+	}
+	fps, errs := git.FingerprintFiles(snap.RepoRoot, git.Scope(snap.Scope), relPaths)
+	for i, fp := range snap.Files {
+		if errs[i] != nil {
+			report.IsStale = true
 			report.ChangedFiles = append(report.ChangedFiles, fp.Path)
-			report.Reasons = append(report.Reasons, fmt.Sprintf("cannot verify %s: %v", fp.Path, err))
+			report.Reasons = append(report.Reasons, fmt.Sprintf("cannot verify %s: %v", fp.Path, errs[i]))
 			continue
 		}
+		cur := fps[i]
 		if cur.Exists != fp.Exists || cur.Size != fp.Size || cur.SHA256 != fp.SHA256 {
 			report.IsStale = true
 			report.ChangedFiles = append(report.ChangedFiles, fp.Path)

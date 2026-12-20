@@ -1,29 +1,68 @@
 package typescript
 
 import (
+	"sync"
+
 	sitter "github.com/tree-sitter/go-tree-sitter"
 	tree_sitter_typescript "github.com/tree-sitter/tree-sitter-typescript/bindings/go"
 
 	"github.com/codetour/codetour/internal/parser"
 )
 
-// Parse parses TypeScript or TSX source code using Tree-sitter.
-func Parse(src []byte, isTSX bool) parser.ParseResult {
-	p := sitter.NewParser()
-	defer p.Close()
+var (
+	langOnce sync.Once
+	tsLang   *sitter.Language
+	tsxLang  *sitter.Language
 
-	var lang *sitter.Language
+	tsParserPool = sync.Pool{New: func() any {
+		return newPooledParser(false)
+	}}
+	tsxParserPool = sync.Pool{New: func() any {
+		return newPooledParser(true)
+	}}
+)
+
+func initLanguages() {
+	langOnce.Do(func() {
+		tsLang = sitter.NewLanguage(tree_sitter_typescript.LanguageTypescript())
+		tsxLang = sitter.NewLanguage(tree_sitter_typescript.LanguageTSX())
+	})
+}
+
+func newPooledParser(isTSX bool) *sitter.Parser {
+	initLanguages()
+	p := sitter.NewParser()
+	lang := tsLang
 	if isTSX {
-		lang = sitter.NewLanguage(tree_sitter_typescript.LanguageTSX())
-	} else {
-		lang = sitter.NewLanguage(tree_sitter_typescript.LanguageTypescript())
+		lang = tsxLang
 	}
 	if err := p.SetLanguage(lang); err != nil {
-		return parser.ParseResult{
-			HasError: true,
-			ErrorMsg: err.Error(),
+		p.Close()
+		return nil
+	}
+	return p
+}
+
+// Parse parses TypeScript or TSX source code using pooled Tree-sitter parsers.
+func Parse(src []byte, isTSX bool) parser.ParseResult {
+	pool := &tsParserPool
+	if isTSX {
+		pool = &tsxParserPool
+	}
+	p, _ := pool.Get().(*sitter.Parser)
+	if p == nil {
+		p = newPooledParser(isTSX)
+		if p == nil {
+			return parser.ParseResult{
+				HasError: true,
+				ErrorMsg: "failed to initialize tree-sitter parser",
+			}
 		}
 	}
+	defer func() {
+		p.Reset()
+		pool.Put(p)
+	}()
 
 	tree := p.Parse(src, nil)
 	if tree == nil {

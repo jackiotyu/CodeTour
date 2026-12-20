@@ -17,6 +17,30 @@ type validatedLLMArtifacts struct {
 	BatchCount int
 }
 
+func readStrictJSON[T any](path string) (T, []byte, error) {
+	var zero T
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return zero, nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	var dst T
+	if err := schema.DecodeStrictJSON(data, &dst); err != nil {
+		return zero, nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return dst, data, nil
+}
+
+func readValidatedManifest(path string) (manifest.Manifest, error) {
+	m, raw, err := readStrictJSON[manifest.Manifest](path)
+	if err != nil {
+		return manifest.Manifest{}, err
+	}
+	if err := schema.ValidateManifest(raw); err != nil {
+		return manifest.Manifest{}, fmt.Errorf("manifest %s schema validation failed: %w", path, err)
+	}
+	return m, nil
+}
+
 func loadAndValidateLLMArtifacts(m manifest.Manifest, llmPath string, explicit bool) (validatedLLMArtifacts, []string, error) {
 	llmBytes, err := os.ReadFile(llmPath)
 	if err != nil {
@@ -35,35 +59,27 @@ func loadAndValidateLLMArtifacts(m manifest.Manifest, llmPath string, explicit b
 		return validatedLLMArtifacts{}, []string{fmt.Sprintf("llm-input schema validation failed: %v", err)}, errors.New("LLM artifacts validation failed")
 	}
 
-	if err := manifest.ValidateLLMInputAgainstManifest(m, llm); err != nil {
+	proj, err := manifest.ValidateLLMInputWithProjection(m, llm)
+	if err != nil {
 		return validatedLLMArtifacts{}, []string{err.Error()}, errors.New("LLM artifacts validation failed")
 	}
 
 	var batchCount int
 	if llm.Mode == manifest.LLMModeBatched {
-		baseDir := filepath.Dir(llmPath)
-		summaries, errs, err := tour.ValidateBatchedArtifacts(m, llm, baseDir)
+		summaries, errs, err := tour.ValidateBatchedArtifactsWithProjection(m, llm, proj, filepath.Dir(llmPath))
 		if err != nil {
 			return validatedLLMArtifacts{}, errs, fmt.Errorf("LLM artifacts validation failed with %d error(s)", len(errs))
 		}
 		batchCount = len(summaries)
 	}
 
-	return validatedLLMArtifacts{
-		Mode:       llm.Mode,
-		BatchCount: batchCount,
-	}, nil, nil
+	return validatedLLMArtifacts{Mode: llm.Mode, BatchCount: batchCount}, nil, nil
 }
 
 func validateSingleBatch(m manifest.Manifest, llmPath string, batchIndex int, stdout, stderr io.Writer) error {
-	llmBytes, err := os.ReadFile(llmPath)
+	llm, llmBytes, err := readStrictJSON[manifest.LLMInput](llmPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: read llm-input %s: %v\n", llmPath, err)
-		return err
-	}
-	var llm manifest.LLMInput
-	if err := schema.DecodeStrictJSON(llmBytes, &llm); err != nil {
-		fmt.Fprintf(stderr, "error: parse llm-input %s: %v\n", llmPath, err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return err
 	}
 	if err := schema.ValidateLLMInput(llmBytes); err != nil {

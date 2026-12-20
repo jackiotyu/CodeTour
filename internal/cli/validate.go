@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 
 	"github.com/codetour/codetour/internal/manifest"
-	"github.com/codetour/codetour/internal/schema"
 	"github.com/codetour/codetour/internal/tour"
 )
 
@@ -32,14 +31,9 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	mBytes, err := os.ReadFile(*manifestPath)
+	m, err := readValidatedManifest(*manifestPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: read manifest %s: %v\n", *manifestPath, err)
-		return 1
-	}
-	var m manifest.Manifest
-	if err := schema.DecodeStrictJSON(mBytes, &m); err != nil {
-		fmt.Fprintf(stderr, "error: parse manifest %s: %v\n", *manifestPath, err)
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 1
 	}
 
@@ -72,14 +66,9 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 	batchCount := llmArtifacts.BatchCount
 
 	if *snapshotPath != "" {
-		snapBytes, err := os.ReadFile(*snapshotPath)
+		snap, _, err := readStrictJSON[manifest.Snapshot](*snapshotPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "error: read snapshot %s: %v\n", *snapshotPath, err)
-			return 1
-		}
-		var snap manifest.Snapshot
-		if err := schema.DecodeStrictJSON(snapBytes, &snap); err != nil {
-			fmt.Fprintf(stderr, "error: parse snapshot %s: %v\n", *snapshotPath, err)
+			fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
 		freshness := manifest.CheckFreshness(snap)

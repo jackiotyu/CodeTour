@@ -86,10 +86,16 @@ func Validate(m manifest.Manifest, tourJSON []byte) (*Tour, []string, error) {
 		}
 	}
 
-	// Check question chunk references.
+	// Check question IDs and chunk references.
+	seenQuestions := map[string]struct{}{}
 	for i, q := range t.Questions {
 		qid := q.ID
-		if qid == "" {
+		if qid != "" {
+			if _, dup := seenQuestions[qid]; dup {
+				errs = append(errs, fmt.Sprintf("duplicate question_id %q", qid))
+			}
+			seenQuestions[qid] = struct{}{}
+		} else {
 			qid = fmt.Sprintf("#%d", i+1)
 		}
 		for _, cid := range q.ChunkIDs {
