@@ -10,7 +10,10 @@ import (
 	"github.com/codetour/codetour/internal/tour"
 )
 
-const dataPlaceholder = "__CODETOUR_DATA__"
+const (
+	dataPlaceholder = "__CODETOUR_DATA__"
+	dataScriptTag   = `<script id="codetour-data" type="application/json">` + dataPlaceholder + `</script>`
+)
 
 // Payload is the complete self-contained dataset embedded into report.html.
 type Payload struct {
@@ -32,18 +35,20 @@ func Render(p Payload) ([]byte, error) {
 		return nil, fmt.Errorf("marshal report payload: %w", err)
 	}
 	safe := escapeForScriptTag(string(raw))
-	if !strings.Contains(templateHTML, dataPlaceholder) {
-		return nil, fmt.Errorf("report template missing placeholder %q", dataPlaceholder)
+	if count := strings.Count(templateHTML, dataScriptTag); count != 1 {
+		return nil, fmt.Errorf("report template must contain exactly one %q tag (found %d)", dataScriptTag, count)
 	}
-	html := strings.Replace(templateHTML, dataPlaceholder, safe, 1)
+	replacement := `<script id="codetour-data" type="application/json">` + safe + `</script>`
+	html := strings.Replace(templateHTML, dataScriptTag, replacement, 1)
 	return []byte(html), nil
 }
 
-// escapeForScriptTag prevents </script> breakouts, HTML comments, and JS line-separator bugs.
+// escapeForScriptTag prevents </script> breakouts, HTML comments, and JS line-separator bugs
+// while keeping the output strictly valid RFC 8259 JSON.
 func escapeForScriptTag(s string) string {
 	r := strings.NewReplacer(
-		"</", `<\/`,
-		"<!--", `<\!--`,
+		"</", `\u003c/`,
+		"<!--", `\u003c!--`,
 		"\u2028", `\u2028`,
 		"\u2029", `\u2029`,
 	)
